@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
-use windows::Win32::Foundation::LocalFree;
-use windows::Win32::Foundation::HLOCAL;
+use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
@@ -10,14 +9,24 @@ const VAULT_ENTROPY: &[u8] = b"Pill.WinUI.AstraVault.v2";
 
 fn get_vault_file_path() -> PathBuf {
     let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
-    let dir = PathBuf::from(local_app_data).join("PillForWindows");
+    let dir = PathBuf::from(local_app_data).join("ThePill");
     let _ = fs::create_dir_all(&dir);
+    dir.join("vault.dat")
+}
+
+fn get_legacy_vault_file_path() -> PathBuf {
+    let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    let dir = PathBuf::from(local_app_data).join("PillForWindows");
     dir.join("astra_gemini_key.dpapi")
 }
 
 #[tauri::command]
-pub fn save_custom_api_key(plain_api_key: String) -> Result<bool, String> {
-    let trimmed = plain_api_key.trim();
+pub fn save_custom_api_key(
+    key: Option<String>,
+    plain_api_key: Option<String>,
+) -> Result<(), String> {
+    let raw = key.or(plain_api_key).unwrap_or_default();
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return clear_custom_api_key();
     }
@@ -54,17 +63,33 @@ pub fn save_custom_api_key(plain_api_key: String) -> Result<bool, String> {
 
         fs::write(get_vault_file_path(), cipher_slice).map_err(|e| e.to_string())?;
     }
-    Ok(true)
+    Ok(())
 }
 
 #[tauri::command]
 pub fn load_custom_api_key() -> Result<Option<String>, String> {
-    let path = get_vault_file_path();
-    if !path.exists() {
+    let primary = get_vault_file_path();
+    let path = if primary.exists() {
+        primary
+    } else {
+        let legacy = get_legacy_vault_file_path();
+        if legacy.exists() {
+            legacy
+        } else {
+            return Ok(None);
+        }
+    };
+
+    let mut cipher_bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+
+    // F8-T2-02: Corrupted cipher payload recovery
+    if cipher_bytes.len() < 16 {
         return Ok(None);
     }
 
-    let mut cipher_bytes = fs::read(path).map_err(|e| e.to_string())?;
     let mut entropy_bytes = VAULT_ENTROPY.to_vec();
 
     let in_blob = CRYPT_INTEGER_BLOB {
@@ -101,15 +126,35 @@ pub fn load_custom_api_key() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-pub fn has_custom_api_key() -> bool {
-    get_vault_file_path().exists()
+pub fn has_custom_api_key() -> Result<bool, String> {
+    let primary = get_vault_file_path();
+    if primary.exists() {
+        if let Ok(meta) = fs::metadata(&primary) {
+            if meta.len() >= 16 {
+                return Ok(true);
+            }
+        }
+    }
+    let legacy = get_legacy_vault_file_path();
+    if legacy.exists() {
+        if let Ok(meta) = fs::metadata(&legacy) {
+            if meta.len() >= 16 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[tauri::command]
-pub fn clear_custom_api_key() -> Result<bool, String> {
-    let path = get_vault_file_path();
-    if path.exists() {
-        let _ = fs::remove_file(path);
+pub fn clear_custom_api_key() -> Result<(), String> {
+    let primary = get_vault_file_path();
+    if primary.exists() {
+        let _ = fs::remove_file(primary);
     }
-    Ok(false)
+    let legacy = get_legacy_vault_file_path();
+    if legacy.exists() {
+        let _ = fs::remove_file(legacy);
+    }
+    Ok(())
 }

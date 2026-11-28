@@ -10,8 +10,31 @@ pub mod window_manager;
 use tauri::{Emitter, Manager};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
+mod app_commands {
+    use tauri::AppHandle;
+
+    #[tauri::command]
+    pub fn quit_pill_app(_app: AppHandle) {
+        std::process::exit(0);
+    }
+
+    #[tauri::command]
+    pub fn fe_log(msg: String) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("d:\\Pill\\fe_debug.log")
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "[FE LOG]: {}", msg);
+        }
+    }
+}
+pub use app_commands::{fe_log, quit_pill_app};
+
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_drag::init())
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_shell::init())
         .plugin(
@@ -30,8 +53,18 @@ pub fn run() {
                 .build(),
         )
         .on_window_event(|window, event| {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("d:\\Pill\\window_events.log")
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "WIN EVENT [{}]: {:?}", window.label(), event);
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "settings-window" {
+                if window.label() == "main-pill" {
+                    api.prevent_close();
+                } else if window.label() == "settings-window" {
                     api.prevent_close();
                     if let Ok(hwnd_raw) = window.hwnd() {
                         let hwnd = windows::Win32::Foundation::HWND(hwnd_raw.0 as _);
@@ -107,35 +140,60 @@ pub fn run() {
             media_gsmtc::get_current_media_track,
             media_gsmtc::media_control_action,
             bluetooth_wifi::scan_wifi_networks,
+            bluetooth_wifi::get_wifi_details,
+            bluetooth_wifi::toggle_wifi_radio,
+            bluetooth_wifi::connect_wifi_network,
             bluetooth_wifi::get_paired_bluetooth_devices,
             bluetooth_wifi::toggle_bluetooth_radio,
+            bluetooth_wifi::toggle_airplane_mode,
             system_controls::get_system_telemetry,
             system_controls::set_master_volume,
             system_controls::toggle_night_light,
+            system_controls::get_display_brightness,
+            system_controls::set_display_brightness,
+            system_controls::set_accessibility_feature,
+            system_controls::toggle_live_captions,
+            system_controls::toggle_energy_saver,
+            system_controls::toggle_mobile_hotspot,
+            system_controls::get_nearby_sharing_mode,
+            system_controls::set_nearby_sharing_mode,
+            system_controls::trigger_cast_flyout,
+            system_controls::set_project_mode,
+            system_controls::get_dnd_state,
+            system_controls::set_dnd_mode,
+            system_controls::get_spatial_audio_mode,
+            system_controls::set_spatial_audio_mode,
+            system_controls::get_mic_mute,
+            system_controls::toggle_mic_mute,
+            system_controls::set_keep_awake,
+            system_controls::launch_screen_snip,
+            system_controls::run_network_speed_test,
+            system_controls::get_audio_endpoints,
+            system_controls::set_default_audio_endpoint,
+            system_controls::get_app_volume_sessions,
+            system_controls::set_app_volume,
+            system_controls::set_app_mute,
+            system_controls::ensure_tray_file_on_disk,
             audio_loopback::start_audio_capture,
             audio_loopback::stop_audio_capture,
+            clipboard_watcher::read_system_clipboard,
+            quit_pill_app,
+            fe_log,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Pill for Windows")
         .run(|_app_handle, event| {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open("d:\\Pill\\events.log")
-            {
-                let _ = writeln!(f, "EVENT: {:?}", event);
-                let _ = f.flush();
-            }
-            if let tauri::RunEvent::ExitRequested { ref code, ref api, .. } = event {
+            if !matches!(event, tauri::RunEvent::MainEventsCleared) {
                 if let Ok(mut f) = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open("d:\\Pill\\events.log")
+                    .open("d:\\Pill\\app_events.log")
                 {
-                    let _ = writeln!(f, "EXIT REQUESTED: code={:?}", code);
-                    let _ = f.flush();
+                    use std::io::Write;
+                    let _ = writeln!(f, "RUN EVENT: {:?}", event);
                 }
+            }
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
                 api.prevent_exit();
             }
         });

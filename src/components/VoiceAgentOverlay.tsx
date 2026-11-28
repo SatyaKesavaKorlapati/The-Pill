@@ -727,7 +727,7 @@ export const InPillAstraPanel: React.FC<InPillAstraPanelProps> = ({
             state={orbVisualState}
             audioLevel={micAudioLevel}
             size={70}
-            style={preferences.astraOrbStyle}
+            style={preferences.astraOrbStyle ?? 'siri_rainbow'}
             lowPowerEco={preferences.featureFlags.lowRamEcoMode}
           />
         </button>
@@ -772,7 +772,7 @@ export const InPillAstraPanel: React.FC<InPillAstraPanelProps> = ({
             state={orbVisualState}
             audioLevel={micAudioLevel}
             size={40}
-            style={preferences.astraOrbStyle}
+            style={preferences.astraOrbStyle ?? 'siri_rainbow'}
             lowPowerEco={preferences.featureFlags.lowRamEcoMode}
           />
         </button>
@@ -858,7 +858,7 @@ export const InPillAstraPanel: React.FC<InPillAstraPanelProps> = ({
               state={orbVisualState}
               audioLevel={micAudioLevel}
               size={38}
-              style={preferences.astraOrbStyle}
+              style={preferences.astraOrbStyle ?? 'siri_rainbow'}
               lowPowerEco={preferences.featureFlags.lowRamEcoMode}
             />
           </button>

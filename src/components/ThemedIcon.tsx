@@ -1042,6 +1042,8 @@ export const ThemedIcon: React.FC<ThemedIconProps> = ({
           <Coffee className="w-full h-full text-amber-300" strokeWidth={sw} />
         ) : name === 'mic' ? (
           <Mic className="w-full h-full text-emerald-300" strokeWidth={sw} />
+        ) : name === 'settings' ? (
+          <Settings className="w-full h-full text-indigo-300" strokeWidth={sw} />
         ) : (
           <Wifi className="w-full h-full text-sky-300" strokeWidth={sw} />
         )}
@@ -1084,6 +1086,8 @@ export const ThemedIcon: React.FC<ThemedIconProps> = ({
           <Coffee className="w-full h-full" strokeWidth={sw} />
         ) : name === 'mic' ? (
           <Mic className="w-full h-full" strokeWidth={sw} />
+        ) : name === 'settings' ? (
+          <Settings className="w-full h-full" strokeWidth={sw} />
         ) : (
           <Wifi className="w-full h-full" strokeWidth={sw} />
         )}
@@ -1125,6 +1129,8 @@ export const ThemedIcon: React.FC<ThemedIconProps> = ({
         <Coffee className="w-full h-full" strokeWidth={sw} />
       ) : name === 'mic' ? (
         <Mic className="w-full h-full" strokeWidth={sw} />
+      ) : name === 'settings' ? (
+        <Settings className="w-full h-full" strokeWidth={sw} />
       ) : (
         <Wifi className="w-full h-full" strokeWidth={sw} />
       )}

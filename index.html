@@ -32,26 +32,38 @@
       }
     </style>
     <script>
-      if (
-        window.location.hash.includes('settings') ||
-        window.location.search.includes('settings')
-      ) {
-        document.documentElement.classList.add('settings-surface');
-        document.body && document.body.classList.add('settings-surface');
-      }
-      window.addEventListener('DOMContentLoaded', function() {
-        if (
-          window.location.hash.includes('settings') ||
-          window.location.search.includes('settings')
-        ) {
-          document.body.classList.add('settings-surface');
+      function markSettingsSurface() {
+        var isSettings =
+          window.__IS_SETTINGS_WINDOW__ ||
+          window.location.hash.indexOf('settings') !== -1 ||
+          window.location.search.indexOf('settings') !== -1 ||
+          (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.metadata && window.__TAURI_INTERNALS__.metadata.currentWindow && window.__TAURI_INTERNALS__.metadata.currentWindow.label === 'settings-window') ||
+          (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.metadata && window.__TAURI_INTERNALS__.metadata.currentWebview && window.__TAURI_INTERNALS__.metadata.currentWebview.label === 'settings-window');
+        if (isSettings) {
+          document.documentElement.classList.add('settings-surface');
+          if (document.body) {
+            document.body.classList.add('settings-surface');
+            document.body.style.backgroundColor = '#090b10';
+          }
         }
-      });
+      }
+      markSettingsSurface();
+      window.addEventListener('DOMContentLoaded', markSettingsSurface);
+      function sendFeLog(msg) {
+        try {
+          if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {
+            window.__TAURI_INTERNALS__.invoke('fe_log', { msg: msg });
+          }
+        } catch (e) {}
+      }
+      sendFeLog('HTML parsed, index.html running');
       window.addEventListener('error', function(e) {
         console.error('GLOBAL JS ERROR:', e.message, e.filename, e.lineno);
+        sendFeLog('GLOBAL JS ERROR: ' + e.message + ' at ' + e.filename + ':' + e.lineno);
       });
       window.addEventListener('unhandledrejection', function(e) {
         console.error('UNHANDLED PROMISE REJECTION:', e.reason);
+        sendFeLog('UNHANDLED PROMISE REJECTION: ' + (e.reason ? (e.reason.stack || e.reason) : 'unknown'));
       });
     </script>
   </head>

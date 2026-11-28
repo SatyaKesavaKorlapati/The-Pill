@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { startDrag } from '@crabnebula/tauri-plugin-drag';
 import {
   ArrowDown,
   ArrowUp,
@@ -550,11 +552,49 @@ export const PillExpandedContent: React.FC<PillExpandedContentProps> = ({
       onTriggerQuickActionToast('AI & Notedown are disabled in Settings');
       return;
     }
-    if (notedownSystemActive && noteRecorderRef.current) {
-      noteRecorderRef.current.stop();
-      setNotedownSystemActive(false);
+
+    const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+    if (notedownSystemActive) {
+      if (isTauri) {
+        try {
+          setNotedownGenerating(true);
+          const base64Wav = await invoke<string>('stop_audio_capture');
+          setNotedownSystemActive(false);
+          playTactilePop('toggleOff');
+          if (base64Wav && base64Wav.length > 50) {
+            await runNotedownSummarize({ audioBase64: base64Wav, mimeType: 'audio/wav' });
+          } else {
+            onTriggerQuickActionToast('No audio captured');
+          }
+        } catch (err) {
+          onTriggerQuickActionToast(err instanceof Error ? err.message : 'Failed to stop system audio capture');
+          setNotedownSystemActive(false);
+        } finally {
+          setNotedownGenerating(false);
+        }
+        return;
+      }
+
+      if (noteRecorderRef.current) {
+        noteRecorderRef.current.stop();
+        setNotedownSystemActive(false);
+        return;
+      }
+    }
+
+    if (isTauri) {
+      try {
+        await invoke('start_audio_capture');
+        setNotedownSystemActive(true);
+        playTactilePop('toggleOn');
+        onTriggerQuickActionToast('Recording system audio via WASAPI Loopback');
+      } catch (err) {
+        onTriggerQuickActionToast(err instanceof Error ? err.message : 'Could not start WASAPI loopback');
+      }
       return;
     }
+
     try {
       if (!navigator.mediaDevices?.getDisplayMedia) {
         onTriggerQuickActionToast('System audio capture requires a desktop browser');
@@ -802,6 +842,50 @@ export const PillExpandedContent: React.FC<PillExpandedContentProps> = ({
     playTactilePop('drop');
   };
 
+  const handleStartDragOut = async (file: TrayFileItem) => {
+    const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+    if (!isTauri) {
+      onTriggerQuickActionToast(`Reverse drag out: ${file.name}`);
+      return;
+    }
+    try {
+      const diskPath = file.filePath || await invoke<string>('ensure_tray_file_on_disk', {
+        name: file.name,
+        content: file.contentPreview,
+        filePath: file.filePath,
+      });
+      if (diskPath) {
+        file.filePath = diskPath;
+        await startDrag({
+          item: [diskPath],
+          icon: '',
+        });
+      }
+    } catch (err) {
+      console.error('Reverse drag failed:', err);
+    }
+  };
+
+  const handleStartClipboardDragOut = async (clip: ClipboardItem) => {
+    const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+    if (!isTauri) return;
+    try {
+      const diskPath = await invoke<string>('ensure_tray_file_on_disk', {
+        name: clip.badgeCode === 'IMG' ? 'copied_image.png' : 'clipboard_export.txt',
+        content: clip.text,
+        filePath: clip.source && clip.source.includes('\\') ? clip.source : undefined,
+      });
+      if (diskPath) {
+        await startDrag({
+          item: [diskPath],
+          icon: '',
+        });
+      }
+    } catch (err) {
+      console.error('Clipboard drag out failed:', err);
+    }
+  };
+
   const handleCopyText = async (id: string, text: string) => {
     try {
       await navigator.clipboard?.writeText(text);
@@ -873,7 +957,8 @@ export const PillExpandedContent: React.FC<PillExpandedContentProps> = ({
         return (
           item.category === 'document' ||
           item.category === 'archive' ||
-          item.category === 'binary'
+          item.category === 'binary' ||
+          (item.category as string) === 'file'
         );
       }
       if (clipFilter === 'colors_links') {
@@ -1119,29 +1204,41 @@ export const PillExpandedContent: React.FC<PillExpandedContentProps> = ({
           </div>
 
           {expandedFullLyrics ? (
-            <div className="flex-1 min-h-0 overflow-y-auto pill-scroll rounded-xl bg-black/30 border border-white/10 p-2 space-y-1 text-[10px]">
-              {currentTrack.lyrics.map((line, idx) => (
-                <button
-                  key={`${idx}-${line}`}
-                  type="button"
-                  onClick={() =>
-                    onSeekTrack(
-                      Math.floor((idx / Math.max(1, currentTrack.lyrics.length)) * currentTrack.durationSec)
-                    )
-                  }
-                  style={idx === lyricIndex ? { color: palette.primaryHex } : undefined}
-                  className={`block w-full text-left leading-snug transition-opacity ${
-                    idx === lyricIndex ? 'font-bold opacity-100' : 'opacity-55 hover:opacity-90'
-                  }`}
-                >
-                  {line}
-                </button>
-              ))}
-            </div>
+            currentTrack.lyrics.length > 0 ? (
+              <div className="flex-1 min-h-0 overflow-y-auto pill-scroll rounded-xl bg-black/30 border border-white/10 p-2 space-y-1 text-[10px]">
+                {currentTrack.lyrics.map((line, idx) => (
+                  <button
+                    key={`${idx}-${line}`}
+                    type="button"
+                    onClick={() =>
+                      onSeekTrack(
+                        Math.floor((idx / Math.max(1, currentTrack.lyrics.length)) * currentTrack.durationSec)
+                      )
+                    }
+                    style={idx === lyricIndex ? { color: palette.primaryHex } : undefined}
+                    className={`block w-full text-left leading-snug transition-opacity ${
+                      idx === lyricIndex ? 'font-bold opacity-100' : 'opacity-55 hover:opacity-90'
+                    }`}
+                  >
+                    {line}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="flex-1 flex items-center justify-center p-3 text-center text-[11px] text-slate-400 italic">
+                No synchronized lyrics available for this audio
+              </div>
+            )
           ) : lyricsOn ? (
-            <div className="px-2 py-1.5 rounded-xl bg-black/25 border border-white/[0.07] text-[10px] italic text-center line-clamp-2">
-              &ldquo;{currentTrack.lyrics[lyricIndex]}&rdquo;
-            </div>
+            currentTrack.lyrics.length > 0 && currentTrack.lyrics[lyricIndex] ? (
+              <div className="px-2 py-1.5 rounded-xl bg-black/25 border border-white/[0.07] text-[10px] italic text-center line-clamp-2">
+                &ldquo;{currentTrack.lyrics[lyricIndex]}&rdquo;
+              </div>
+            ) : (
+              <div className="px-2 py-1.5 rounded-xl bg-black/25 border border-white/[0.07] text-[10px] text-slate-400 italic text-center">
+                Lyrics not available
+              </div>
+            )
           ) : (
             <FluidMusicVisualizer
               style={preferences.musicVisualizer}
@@ -1336,42 +1433,52 @@ export const PillExpandedContent: React.FC<PillExpandedContentProps> = ({
 
           {/* Fused Lyric + Living Scrubber Capsule (or Expandable Full Lyrics View) */}
           {expandedFullLyrics ? (
-            <div className="max-h-24 overflow-y-auto pill-scroll px-2.5 py-1.5 rounded-xl bg-black/35 border border-white/10 space-y-1">
-              {currentTrack.lyrics.map((line, idx) => (
-                <button
-                  key={`${idx}-${line}`}
-                  type="button"
-                  onClick={() =>
-                    onSeekTrack(
-                      Math.floor(
-                        (idx / Math.max(1, currentTrack.lyrics.length)) * currentTrack.durationSec
+            currentTrack.lyrics.length > 0 ? (
+              <div className="max-h-24 overflow-y-auto pill-scroll px-2.5 py-1.5 rounded-xl bg-black/35 border border-white/10 space-y-1">
+                {currentTrack.lyrics.map((line, idx) => (
+                  <button
+                    key={`${idx}-${line}`}
+                    type="button"
+                    onClick={() =>
+                      onSeekTrack(
+                        Math.floor(
+                          (idx / Math.max(1, currentTrack.lyrics.length)) * currentTrack.durationSec
+                        )
                       )
-                    )
-                  }
-                  style={idx === lyricIndex ? { color: palette.primaryHex } : undefined}
-                  className={`block w-full text-left text-[11px] leading-snug transition-opacity ${
-                    idx === lyricIndex ? 'font-semibold opacity-100' : 'opacity-55 hover:opacity-90'
-                  }`}
-                >
-                  &ldquo;{line}&rdquo;
-                </button>
-              ))}
-            </div>
+                    }
+                    style={idx === lyricIndex ? { color: palette.primaryHex } : undefined}
+                    className={`block w-full text-left text-[11px] leading-snug transition-opacity ${
+                      idx === lyricIndex ? 'font-semibold opacity-100' : 'opacity-55 hover:opacity-90'
+                    }`}
+                  >
+                    &ldquo;{line}&rdquo;
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="px-3 py-3 rounded-xl bg-black/25 border border-white/[0.07] text-center text-xs text-slate-400 italic">
+                No synchronized lyrics available for this audio
+              </div>
+            )
           ) : (
             <div className="px-2.5 py-1.5 rounded-xl bg-black/25 border border-white/[0.07] flex flex-col gap-1">
               {lyricsOn && (
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] opacity-90 italic truncate select-text">
-                    &ldquo;{currentTrack.lyrics[lyricIndex]}&rdquo;
+                    {currentTrack.lyrics.length > 0 && currentTrack.lyrics[lyricIndex]
+                      ? `\u201C${currentTrack.lyrics[lyricIndex]}\u201D`
+                      : 'Lyrics not available for this track'}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setExpandedFullLyrics(true)}
-                    style={{ color: isLight ? '#9a3412' : palette.primaryHex }}
-                    className="text-[10px] font-semibold shrink-0 hover:underline"
-                  >
-                    Full Lyrics
-                  </button>
+                  {currentTrack.lyrics.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setExpandedFullLyrics(true)}
+                      style={{ color: isLight ? '#9a3412' : palette.primaryHex }}
+                      className="text-[10px] font-semibold shrink-0 hover:underline"
+                    >
+                      Full Lyrics
+                    </button>
+                  )}
                 </div>
               )}
               <LivingProgressBar
@@ -2014,7 +2121,13 @@ export const PillExpandedContent: React.FC<PillExpandedContentProps> = ({
       return (
         <div
           key={clip.id}
-          className={`${dynamicSpanCls} group relative rounded-2xl overflow-hidden border transition-all ${cardSurfaceCls}`}
+          draggable
+          onDragStart={async (e) => {
+            e.preventDefault();
+            await handleStartClipboardDragOut(clip);
+          }}
+          className={`${dynamicSpanCls} group relative rounded-2xl overflow-hidden border cursor-grab active:cursor-grabbing select-none transition-all ${cardSurfaceCls}`}
+          title={`Drag clip out: ${clip.text}`}
         >
           <button
             type="button"
@@ -2094,7 +2207,13 @@ export const PillExpandedContent: React.FC<PillExpandedContentProps> = ({
     return (
       <div
         key={clip.id}
-        className={`${dynamicSpanCls} border rounded-2xl p-2.5 flex flex-col justify-between gap-2 transition-colors ${cardSurfaceCls}`}
+        draggable
+        onDragStart={async (e) => {
+          e.preventDefault();
+          await handleStartClipboardDragOut(clip);
+        }}
+        className={`${dynamicSpanCls} border rounded-2xl p-2.5 flex flex-col justify-between gap-2 cursor-grab active:cursor-grabbing select-none transition-colors ${cardSurfaceCls}`}
+        title={`Drag clip out: ${clip.text}`}
       >
         {/* Top Metadata + Pin / Copy / Individual Delete Action Row */}
         <div className="flex items-center justify-between gap-1.5">
@@ -2725,11 +2844,33 @@ export const PillExpandedContent: React.FC<PillExpandedContentProps> = ({
               </div>
             ) : (
               <>
-                <div className="grid grid-cols-3 gap-2">
-                  {trayFiles.slice(0, 6).map((file) => (
+                <div className="grid grid-cols-3 gap-2 max-h-[310px] overflow-y-auto pill-scroll pr-1">
+                  {trayFiles.slice(0, 18).map((file) => (
                     <div
                       key={file.id}
-                      className={`group border rounded-xl p-2.5 flex flex-col justify-between ${cardSurfaceCls}`}
+                      draggable
+                      onMouseDown={() => {
+                        if (!file.filePath && typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+                          invoke<string>('ensure_tray_file_on_disk', {
+                            name: file.name,
+                            content: file.contentPreview,
+                            filePath: file.filePath,
+                          }).then((p) => {
+                            file.filePath = p;
+                          }).catch(() => {});
+                        }
+                      }}
+                      onDragStart={(e) => {
+                        if (file.filePath) {
+                          try {
+                            e.dataTransfer.setData('text/plain', file.filePath);
+                            e.dataTransfer.setData('text/uri-list', `file:///${file.filePath.replace(/\\/g, '/')}`);
+                          } catch {}
+                        }
+                        handleStartDragOut(file);
+                      }}
+                      className={`group border rounded-xl p-2.5 flex flex-col justify-between cursor-grab active:cursor-grabbing select-none transition-all hover:scale-[1.01] hover:shadow-md ${cardSurfaceCls}`}
+                      title={`Drag out to Desktop or File Explorer: ${file.name}`}
                     >
                       <div className="flex items-center justify-between gap-1">
                         <span

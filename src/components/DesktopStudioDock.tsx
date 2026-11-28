@@ -122,10 +122,6 @@ export const DesktopStudioDock: React.FC<DesktopStudioDockProps> = ({
                   'application/x-dynamic-pill-file',
                   JSON.stringify(file)
                 );
-                e.dataTransfer.setData(
-                  'application/x-dynamic-ledge-file',
-                  JSON.stringify(file)
-                );
                 e.dataTransfer.effectAllowed = 'copy';
               }}
               onClick={() => onSendDesktopFileToTray(file)}

@@ -23,3 +23,12 @@ desktop.ini
 .env
 .env.local
 user_preferences.json
+.venv/
+venv/
+agt-env/
+__pycache__/
+build/
+out/
+.env.*
+*.db-wal
+*.db-shm

@@ -140,6 +140,7 @@ export interface PillCapsuleProps {
   preferences: PillPreferences;
   onUpdatePreferences: (patch: Partial<PillPreferences>) => void;
   stealthRevealedByShortcut: boolean;
+  hasLiveMedia?: boolean;
 }
 
 export const PillCapsule: React.FC<PillCapsuleProps> = ({
@@ -207,6 +208,7 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
   preferences,
   onUpdatePreferences,
   stealthRevealedByShortcut,
+  hasLiveMedia = false,
 }) => {
   const [isHovered, setIsHovered] = useState(false);
   const [edgeTouched, setEdgeTouched] = useState(false);
@@ -225,7 +227,11 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
 
   const effectiveAstraActive = Boolean(isAstraOpen && preferences.aiEnabled && !isExpanded);
 
-  const musicVisible = preferences.featureFlags.nowPlaying && Boolean(currentTrack);
+  const musicVisible =
+    Boolean(preferences.showNowPlayingInCompactPill ?? true) &&
+    preferences.featureFlags.nowPlaying &&
+    Boolean(currentTrack) &&
+    (hasLiveMedia ? true : isPlaying);
   const timerVisible = preferences.featureFlags.quickTimers && timerRemainingSec !== null;
 
   const hasPrimaryActivity =
@@ -241,7 +247,7 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
     (preferences.shapeStyle === PillShapeStyle.SplitDualCapsule || (musicVisible && (timerVisible || keepAwake)));
 
   const isStealthHidden =
-    preferences.stealthAutoHide &&
+    Boolean(preferences.stealthAutoHide) &&
     !isExpanded &&
     !effectiveAstraActive &&
     transientHud === 'none' &&
@@ -512,6 +518,16 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
     };
   }, [isExpanded, effectiveAstraActive, onCollapse, onCloseVoiceAgent]);
 
+  useEffect(() => {
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      import('@tauri-apps/api/core').then(({ invoke }) => {
+        invoke('fe_log', {
+          msg: `CAPSULE_STATE: targetGeo=${JSON.stringify(targetGeometry)}, isStealth=${isStealthHidden}, material=${preferences.material}`,
+        }).catch(() => {});
+      });
+    }
+  }, [targetGeometry, isStealthHidden, preferences.material]);
+
   // Synchronize Tauri OS window pass-through hit testing when context menu opens/closes
   useEffect(() => {
     if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
@@ -539,7 +555,51 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
     let unlistenLeft: (() => void) | null = null;
     let unlistenEntered: (() => void) | null = null;
     let unlistenOutside: (() => void) | null = null;
+    let unlistenDragDrop: (() => void) | null = null;
     let leaveToleranceTimer: number | null = null;
+
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      import('@tauri-apps/api/window').then(({ getCurrentWindow }) => {
+        const appWin = getCurrentWindow();
+        appWin.onDragDropEvent((event) => {
+          if (event.payload.type === 'enter' || event.payload.type === 'over') {
+            setIsDragOver(true);
+            setIsHovered(true);
+          } else if (event.payload.type === 'leave') {
+            setIsDragOver(false);
+          } else if (event.payload.type === 'drop') {
+            setIsDragOver(false);
+            const paths = event.payload.paths;
+            if (paths && paths.length > 0) {
+              const incoming: TrayFileItem[] = paths.map((fullPath, idx) => {
+                const name = fullPath.split(/[/\\]/).pop() || fullPath;
+                const ext = name.includes('.')
+                  ? name.split('.').pop()!.toUpperCase().slice(0, 5)
+                  : 'FILE';
+                return {
+                  id: `os-drop-${Date.now()}-${idx}`,
+                  name,
+                  extension: ext,
+                  filePath: fullPath,
+                  sizeLabel: 'Local File',
+                  addedAt: 'Just now',
+                  pinned: false,
+                  contentPreview: `Dropped from Windows: ${fullPath}`,
+                };
+              });
+              onAddTrayFiles(incoming);
+              playTactilePop('drop');
+              onExpand('tray');
+              onTriggerQuickActionToast(
+                `Added ${incoming.length} file${incoming.length > 1 ? 's' : ''} to Pill Tray`
+              );
+            }
+          }
+        }).then((u) => {
+          unlistenDragDrop = u;
+        });
+      });
+    }
 
     import('@tauri-apps/api/event').then(({ listen }) => {
       listen('pill://cursor-left-pill', () => {
@@ -581,6 +641,7 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
       unlistenLeft?.();
       unlistenEntered?.();
       unlistenOutside?.();
+      unlistenDragDrop?.();
     };
   }, []);
 
@@ -599,9 +660,7 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
     e.preventDefault();
     setIsDragOver(false);
 
-    const customDesktopPayload =
-      e.dataTransfer.getData('application/x-dynamic-pill-file') ||
-      e.dataTransfer.getData('application/x-dynamic-ledge-file');
+    const customDesktopPayload = e.dataTransfer.getData('application/x-dynamic-pill-file');
     if (customDesktopPayload) {
       try {
         const parsed = JSON.parse(customDesktopPayload) as TrayFileItem;
@@ -722,35 +781,10 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
       )}
 
       {/* Hidden Zero-Cost SVG Metaball Filter for Liquid Meniscus Coalescence */}
-      <svg className="sr-only" aria-hidden="true">
+      <svg className="absolute w-0 h-0 pointer-events-none" style={{ position: 'absolute', width: 0, height: 0, overflow: 'hidden' }} aria-hidden="true">
         <defs>
           <filter
             id="pill-liquid-goo"
-            x="-35%"
-            y="-35%"
-            width="190%"
-            height="190%"
-            colorInterpolationFilters="sRGB"
-          >
-            <feGaussianBlur in="SourceGraphic" stdDeviation="7.2" result="blur" />
-            <feColorMatrix
-              in="blur"
-              mode="matrix"
-              values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 26 -11"
-              result="goo"
-            />
-            <feDropShadow
-              in="goo"
-              dx="0"
-              dy="1"
-              stdDeviation="0.6"
-              floodColor="#94a3b8"
-              floodOpacity="0.22"
-              result="rimmed"
-            />
-          </filter>
-          <filter
-            id="ledge-liquid-goo"
             x="-35%"
             y="-35%"
             width="190%"
@@ -778,7 +812,7 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
       </svg>
 
       {/* Screen-Edge Touch Sensor Strip when Stealth Auto-Hide is active */}
-      {preferences.stealthAutoHide && preferences.revealOnEdgeTouch && (
+      {(preferences.stealthAutoHide || isStealthHidden) && preferences.revealOnEdgeTouch && (
         <button
           type="button"
           data-testid="screen-edge-sensor"
@@ -856,6 +890,7 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
             setContextMenuPos({ x: e.clientX, y: e.clientY });
           }}
           style={{
+            transform: `translate3d(0, ${(isBottomAnchor ? -targetGeometry.topOffset : targetGeometry.topOffset)}px, 0)`,
             transformOrigin: isBottomAnchor ? '50% 100%' : '50% 0%',
           }}
           className="relative flex items-center pointer-events-auto will-change-transform max-w-[calc(100vw-16px)] before:absolute before:-top-1 before:left-0 before:right-0 before:h-2 before:content-['']"
@@ -976,8 +1011,8 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
                     : isGlass
                       ? 'backdrop-blur-2xl bg-gradient-to-b from-white/[0.12] to-white/[0.02] ring-1 ring-white/25 shadow-[0_22px_50px_rgba(0,0,0,0.55),inset_0_1px_0_rgba(255,255,255,0.32)]'
                       : isGraphite
-                        ? 'ring-1 ring-white/18 shadow-[0_18px_44px_rgba(0,0,0,0.68),inset_0_1px_0_rgba(255,255,255,0.14)]'
-                        : 'ring-1 ring-white/[0.15] shadow-[0_18px_44px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.11)]'
+                        ? 'bg-[#151924] ring-1 ring-white/18 shadow-[0_18px_44px_rgba(0,0,0,0.68),inset_0_1px_0_rgba(255,255,255,0.14)]'
+                        : 'bg-[#050609] ring-1 ring-white/[0.15] shadow-[0_18px_44px_rgba(0,0,0,0.72),inset_0_1px_0_rgba(255,255,255,0.11)]'
             }`}
           >
             {/* Minimalist Razor Specular Horizon Highlight */}
@@ -1298,7 +1333,7 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
                         className="w-5 h-5 rounded-full shrink-0 ring-1 ring-white/20"
                       />
                       <span
-                        className={`text-xs font-medium truncate max-w-[130px] ${
+                        className={`text-xs font-medium truncate max-w-[140px] ${
                           isLightPaper ? 'text-stone-900 font-semibold' : 'text-slate-100'
                         }`}
                       >
@@ -1313,14 +1348,6 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
                           aria-label="OS Privacy Mask enabled"
                         />
                       )}
-                      <span
-                        aria-hidden="true"
-                        className={`w-2.5 h-2.5 rounded-full ${
-                          isLightPaper
-                            ? 'bg-stone-800/80 ring-1 ring-stone-900/20'
-                            : 'bg-[#0c1018] ring-1 ring-white/10'
-                        }`}
-                      />
                       {preferences.liveMusicBars && (
                         <FluidMusicVisualizer
                           style={preferences.musicVisualizer}
@@ -1339,10 +1366,6 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
                       <Timer className="w-3.5 h-3.5" />
                       <span>Timer</span>
                     </span>
-                    <span
-                      aria-hidden="true"
-                      className="w-2.5 h-2.5 rounded-full bg-[#0c1018] ring-1 ring-white/10"
-                    />
                     <span className="text-xs font-mono font-semibold text-amber-200 tabular-nums">
                       {formatDurationClock(timerRemainingSec ?? 0)}
                     </span>
@@ -1359,10 +1382,6 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
                       />
                       <span>{systemState.batteryPct}%</span>
                     </span>
-                    <span
-                      aria-hidden="true"
-                      className="w-2 h-2 rounded-full bg-[#0c1018] ring-1 ring-white/10"
-                    />
                     <span className="text-[11px] font-mono text-sky-300 tabular-nums">
                       CPU {systemState.cpuUsagePct.toFixed(0)}%
                     </span>
@@ -1370,42 +1389,20 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
                 ) : keepAwake ? (
                   <>
                     <span className="text-[11px] font-medium text-emerald-300">Awake</span>
-                    <span
-                      aria-hidden="true"
-                      className="w-2.5 h-2.5 rounded-full bg-[#0c1018] ring-1 ring-white/10"
-                    />
                     <Coffee className="w-3.5 h-3.5 text-emerald-300" />
                   </>
                 ) : (
-                  <div className="w-full h-full flex items-center justify-between px-3 select-none">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <img
-                        src={getThemeIconUrl(preferences.themeId)}
-                        alt="The Pill"
-                        className="w-5 h-5 rounded-md object-contain shrink-0 ring-1 ring-white/20"
-                      />
-                      <span
-                        className={`text-xs font-semibold truncate ${
-                          isLightPaper ? 'text-stone-900' : 'text-slate-100'
-                        }`}
-                      >
-                        {palette.name}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span
-                        aria-hidden="true"
-                        className={`w-2.5 h-2.5 rounded-full ${
-                          isLightPaper
-                            ? 'bg-stone-800/80 ring-1 ring-stone-900/20'
-                            : 'bg-[#0c1018] ring-1 ring-white/10'
-                        }`}
-                      />
-                      <span
-                        className="w-2 h-2 rounded-full animate-pulse"
-                        style={{ backgroundColor: palette.primaryHex }}
-                      />
-                    </div>
+                  <div className="w-full h-full flex items-center justify-between px-3.5 select-none">
+                    <span
+                      className={`text-xs font-medium tracking-tight truncate ${
+                        isLightPaper ? 'text-stone-800' : 'text-slate-200'
+                      }`}
+                    >
+                      Press to open
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-400 tabular-nums shrink-0">
+                      {preferences.toggleShortcut}
+                    </span>
                   </div>
                 )}
               </button>
@@ -1618,6 +1615,26 @@ export const PillCapsule: React.FC<PillCapsuleProps> = ({
               className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-white/10 active:bg-white/15 text-sky-300 transition-colors cursor-pointer"
             >
               Full Studio Settings…
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenuPos(null);
+                playTactilePop('confirm');
+                import('@tauri-apps/api/core')
+                  .then(({ invoke }) => {
+                    invoke('quit_pill_app').catch(() => {
+                      window.close();
+                    });
+                  })
+                  .catch(() => {
+                    window.close();
+                  });
+              }}
+              className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-rose-500/20 active:bg-rose-500/30 text-rose-400 hover:text-rose-300 transition-colors cursor-pointer"
+            >
+              Quit Pill
             </button>
           </div>
         </>

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import {
   AudioLines,
   Check,
@@ -521,7 +522,27 @@ export const IslandAiAssistantPanel: React.FC<IslandAiAssistantPanelProps> = ({
   };
 
   const toggleAssistSystemAudio = async () => {
+    const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
     if (assistSystemListening) {
+      if (isTauri) {
+        try {
+          setAssistLoading(true);
+          const base64Wav = await invoke<string>('stop_audio_capture');
+          setAssistSystemListening(false);
+          playTactilePop('toggleOff');
+          if (base64Wav && base64Wav.length > 50) {
+            await runAssistQuery({ audioBase64: base64Wav, mimeType: 'audio/wav' });
+          }
+        } catch (err) {
+          setAssistError(err instanceof Error ? err.message : 'Could not stop audio capture');
+          setAssistSystemListening(false);
+        } finally {
+          setAssistLoading(false);
+        }
+        return;
+      }
+
       if (
         assistSystemRecorderRef.current &&
         assistSystemRecorderRef.current.state !== 'inactive'
@@ -537,6 +558,17 @@ export const IslandAiAssistantPanel: React.FC<IslandAiAssistantPanelProps> = ({
 
     stopAssistListeners();
     setAssistError(null);
+
+    if (isTauri) {
+      try {
+        await invoke('start_audio_capture');
+        setAssistSystemListening(true);
+        playTactilePop('toggleOn');
+      } catch (err) {
+        setAssistError(err instanceof Error ? err.message : 'Could not start WASAPI loopback audio capture.');
+      }
+      return;
+    }
 
     try {
       if (!navigator.mediaDevices?.getDisplayMedia) {

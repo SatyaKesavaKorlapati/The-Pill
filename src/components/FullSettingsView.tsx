@@ -1,15 +1,20 @@
 import React, { useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
   Bluetooth,
+  CheckCircle2,
   ChevronRight,
   Cpu,
+  Eye,
   EyeOff,
   Grid,
+  Key,
   Keyboard,
   Layers,
+  Loader2,
   Maximize2,
   Mic,
   Minimize2,
@@ -18,7 +23,9 @@ import {
   Palette,
   PanelLeft,
   Plus,
+  Power,
   RotateCcw,
+  Save,
   ShieldCheck,
   Sliders,
   Sparkles,
@@ -29,6 +36,13 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import {
+  clearApiKey,
+  hasApiKey,
+  loadApiKey,
+  runAstraAgentCommand,
+  saveApiKey,
+} from '../utils/geminiClient';
 import { DEFAULT_PREFERENCES } from '../data/demoData';
 import {
   AiAssistantModelId,
@@ -643,6 +657,34 @@ export const FullSettingsView: React.FC<FullSettingsViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleRootMouseEnter = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  const handleRootMouseLeave = () => {
+    if ((preferences.closeSettingsOnMouseLeave ?? true) && !isFullscreen) {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+      }
+      closeTimerRef.current = setTimeout(() => {
+        handleClose();
+      }, 650);
+    }
+  };
+
   const handleMinimize = async () => {
     if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
       try {
@@ -689,6 +731,10 @@ export const FullSettingsView: React.FC<FullSettingsViewProps> = ({
   };
 
   const handleClose = async () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
     if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
       try {
         const { invoke } = await import('@tauri-apps/api/core');
@@ -701,6 +747,94 @@ export const FullSettingsView: React.FC<FullSettingsViewProps> = ({
       } catch {}
     }
     onBackToSimulator();
+  };
+
+  // Gemini DPAPI Vault Key State
+  const [geminiApiKeyInput, setGeminiApiKeyInput] = useState('');
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [vaultStatus, setVaultStatus] = useState<'checking' | 'configured' | 'unconfigured'>('checking');
+  const [keyValidationState, setKeyValidationState] = useState<'idle' | 'validating' | 'valid' | 'invalid'>('idle');
+  const [validationMessage, setValidationMessage] = useState('');
+
+  React.useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        const has = await hasApiKey();
+        if (mounted) {
+          setVaultStatus(has ? 'configured' : 'unconfigured');
+          if (has) {
+            const key = await loadApiKey();
+            if (mounted && key) {
+              setGeminiApiKeyInput(key);
+            }
+          }
+        }
+      } catch {
+        if (mounted) setVaultStatus('unconfigured');
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const handleSaveKey = async () => {
+    const trimmed = geminiApiKeyInput.trim();
+    if (!trimmed) {
+      await handleClearKey();
+      return;
+    }
+    playTactilePop('confirm');
+    try {
+      await saveApiKey(trimmed);
+      setVaultStatus('configured');
+      setValidationMessage('Key securely encrypted and stored in Windows DPAPI vault.');
+      setKeyValidationState('idle');
+    } catch (e: any) {
+      setValidationMessage('Failed to save key to DPAPI vault: ' + (e?.message || e));
+      setKeyValidationState('invalid');
+    }
+  };
+
+  const handleTestConnection = async () => {
+    const keyToTest = geminiApiKeyInput.trim();
+    if (!keyToTest) {
+      setKeyValidationState('invalid');
+      setValidationMessage('Please enter an API key before testing connection.');
+      return;
+    }
+    playTactilePop('tab');
+    setKeyValidationState('validating');
+    setValidationMessage('Testing connection to Gemini API...');
+    try {
+      await saveApiKey(keyToTest);
+      const res = await runAstraAgentCommand('Respond with one word: OK');
+      if (res.success) {
+        setKeyValidationState('valid');
+        setVaultStatus('configured');
+        setValidationMessage('Connection successful! Gemini API authenticated.');
+      } else {
+        setKeyValidationState('invalid');
+        setValidationMessage(res.error || res.response || 'Connection failed.');
+      }
+    } catch (e: any) {
+      setKeyValidationState('invalid');
+      setValidationMessage('Validation error: ' + (e?.message || e));
+    }
+  };
+
+  const handleClearKey = async () => {
+    playTactilePop('toggleOff');
+    try {
+      await clearApiKey();
+      setGeminiApiKeyInput('');
+      setVaultStatus('unconfigured');
+      setKeyValidationState('idle');
+      setValidationMessage('Gemini API key cleared from DPAPI vault.');
+    } catch (e: any) {
+      setValidationMessage('Failed to clear key: ' + (e?.message || e));
+    }
   };
 
   // Interactive preview values so users can drag and test every slider & tile live inside Settings
@@ -831,11 +965,8 @@ export const FullSettingsView: React.FC<FullSettingsViewProps> = ({
 
   return (
     <div
-      onMouseLeave={() => {
-        if (preferences.closeSettingsOnMouseLeave ?? true) {
-          handleClose();
-        }
-      }}
+      onMouseEnter={handleRootMouseEnter}
+      onMouseLeave={handleRootMouseLeave}
       className="w-full h-screen flex flex-col bg-[#090b10] text-slate-100 overflow-hidden select-none"
     >
       {/* 1. Custom Titlebar Header with Window Drag Region and Windows 11 Controls */}
@@ -871,6 +1002,25 @@ export const FullSettingsView: React.FC<FullSettingsViewProps> = ({
 
         {/* Windows 11 Window Controls */}
         <div className="flex items-center h-full pointer-events-auto -mr-3">
+          <button
+            type="button"
+            title="Quit Pill completely"
+            onClick={async () => {
+              playTactilePop('collapse');
+              if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+                try {
+                  const { invoke } = await import('@tauri-apps/api/core');
+                  await invoke('quit_pill_app');
+                  return;
+                } catch {}
+              }
+              window.close();
+            }}
+            className="h-10 px-2.5 flex items-center gap-1.5 hover:bg-rose-600/40 text-rose-400 hover:text-white transition-colors text-xs font-semibold mr-1"
+          >
+            <Power className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Exit App</span>
+          </button>
           <button
             type="button"
             title="Minimize"
@@ -984,6 +1134,28 @@ export const FullSettingsView: React.FC<FullSettingsViewProps> = ({
             >
               <RotateCcw className="w-3.5 h-3.5 shrink-0" />
               {!isSidebarCollapsed && <span className="truncate">Reset Defaults</span>}
+            </button>
+
+            <button
+              type="button"
+              title={isSidebarCollapsed ? 'Quit & Exit Pill' : undefined}
+              onClick={async () => {
+                playTactilePop('collapse');
+                if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+                  try {
+                    const { invoke } = await import('@tauri-apps/api/core');
+                    await invoke('quit_pill_app');
+                    return;
+                  } catch {}
+                }
+                window.close();
+              }}
+              className={`w-full flex items-center rounded-xl text-xs font-semibold text-rose-400 hover:text-white hover:bg-rose-600/30 border border-rose-500/25 transition-all ${
+                isSidebarCollapsed ? 'justify-center p-2.5' : 'gap-2.5 px-3 py-2 text-left'
+              }`}
+            >
+              <Power className="w-3.5 h-3.5 shrink-0 text-rose-400" />
+              {!isSidebarCollapsed && <span className="truncate">Quit & Exit Pill</span>}
             </button>
           </div>
         </aside>
@@ -3305,17 +3477,129 @@ export const FullSettingsView: React.FC<FullSettingsViewProps> = ({
                     />
                   </label>
 
-                  <div className="p-3 rounded-xl bg-emerald-500/[0.06] border border-emerald-400/20 flex items-start gap-2.5">
-                    <ShieldCheck className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-emerald-200">
-                        Managed Server-Side Secret Integration
+                {/* Gemini Client & DPAPI Encrypted Vault Key Management */}
+                <div className="p-4 rounded-xl bg-white/[0.03] border border-cyan-500/20 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-8 h-8 rounded-lg bg-cyan-500/10 border border-cyan-400/30 flex items-center justify-center text-cyan-400">
+                        <Key className="w-4 h-4" />
                       </div>
-                      <div className="text-[11px] text-slate-300/90 leading-snug mt-0.5">
-                        All Gemini calls route securely via <span className="font-mono">/api/ai/*</span> using your attached key in <strong>Settings &gt; Secrets</strong>, while Windows NativeAOT uses DPAPI (<span className="font-mono">AstraOrbAndVaultService.cs</span>).
+                      <div>
+                        <div className="text-xs font-semibold text-white flex items-center gap-2">
+                          <span>Gemini API Key &amp; DPAPI Vault</span>
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-cyan-500/10 text-cyan-300 border border-cyan-500/20">
+                            DPAPI Encrypted
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          Direct client-side AI integration using <code className="font-mono text-slate-300">@google/genai</code>. Encrypted locally with Windows DPAPI (<code className="font-mono text-slate-300">CryptProtectData</code>).
+                        </div>
                       </div>
                     </div>
+
+                    {/* Vault Status Indicator */}
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {vaultStatus === 'checking' && (
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-400 bg-white/[0.04] px-2.5 py-1 rounded-lg border border-white/10">
+                          <Loader2 className="w-3 h-3 animate-spin text-slate-400" />
+                          <span>Checking Vault...</span>
+                        </span>
+                      )}
+                      {vaultStatus === 'configured' && (
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-300 bg-emerald-500/10 px-2.5 py-1 rounded-lg border border-emerald-500/30">
+                          <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                          <span>DPAPI Vault: Secured</span>
+                        </span>
+                      )}
+                      {vaultStatus === 'unconfigured' && (
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-300 bg-amber-500/10 px-2.5 py-1 rounded-lg border border-amber-500/30">
+                          <AlertCircle className="w-3 h-3 text-amber-400" />
+                          <span>DPAPI Vault: Not Configured</span>
+                        </span>
+                      )}
+                    </div>
                   </div>
+
+                  {/* Input & Actions */}
+                  <div className="space-y-2 pt-1">
+                    <div className="relative">
+                      <input
+                        type={showApiKey ? 'text' : 'password'}
+                        value={geminiApiKeyInput}
+                        onChange={(e) => {
+                          setGeminiApiKeyInput(e.target.value);
+                          setKeyValidationState('idle');
+                          setValidationMessage('');
+                        }}
+                        placeholder="AIzaSy... (Saved securely in %LOCALAPPDATA%/ThePill/vault.dat)"
+                        className="w-full px-3.5 py-2.5 pr-10 rounded-xl bg-black/40 border border-white/15 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 focus:ring-1 focus:ring-cyan-400 transition-colors font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowApiKey(!showApiKey)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white transition-colors p-1"
+                        title={showApiKey ? 'Hide key' : 'Show key'}
+                      >
+                        {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleSaveKey}
+                        className="px-3.5 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 text-xs font-medium transition-colors flex items-center gap-1.5"
+                      >
+                        <Save className="w-3.5 h-3.5 text-cyan-400" />
+                        <span>Save to DPAPI Vault</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleTestConnection}
+                        disabled={keyValidationState === 'validating'}
+                        className="px-3.5 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/15 text-slate-200 text-xs font-medium transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        {keyValidationState === 'validating' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                        )}
+                        <span>{keyValidationState === 'validating' ? 'Validating...' : 'Test Connection'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleClearKey}
+                        className="px-3.5 py-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/20 border border-red-500/20 hover:border-red-500/40 text-red-300 text-xs font-medium transition-colors flex items-center gap-1.5 ml-auto"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-red-400" />
+                        <span>Clear Key</span>
+                      </button>
+                    </div>
+
+                    {validationMessage && (
+                      <div
+                        className={`text-[11px] p-2.5 rounded-lg border flex items-start gap-2 ${
+                          keyValidationState === 'valid' || (vaultStatus === 'configured' && keyValidationState === 'idle')
+                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                            : keyValidationState === 'invalid'
+                            ? 'bg-red-500/10 border-red-500/30 text-red-200'
+                            : 'bg-cyan-500/10 border-cyan-500/30 text-cyan-200'
+                        }`}
+                      >
+                        {keyValidationState === 'valid' || (vaultStatus === 'configured' && keyValidationState === 'idle') ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                        ) : keyValidationState === 'invalid' ? (
+                          <AlertCircle className="w-3.5 h-3.5 text-red-400 shrink-0 mt-0.5" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
+                        )}
+                        <span>{validationMessage}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
                 </div>
 
                 {/* 30 Live Animated Siri Orb, Naruto Shinobi, F1 HUD & Cosmos Avatars */}

@@ -240,6 +240,7 @@ export interface TrayFileItem {
   addedAt: string;
   pinned: boolean;
   contentPreview: string;
+  filePath?: string;
 }
 
 export interface ClipboardItem {
@@ -308,7 +309,6 @@ export interface WindowsSystemState {
   systemRamUsedGb: number;
   systemRamTotalGb: number;
   pillNativeRamMb: number;
-  ledgeNativeRamMb?: number;
   nvmeReadMb: number;
   netDownMbps: number;
   netUpMbps: number;
@@ -448,6 +448,7 @@ export interface PillPreferences {
   // OS & Privacy
   openAtLogin: boolean;
   nowPlayingFilter: 'all' | 'music-only';
+  showNowPlayingInCompactPill?: boolean;
   enabledAgents: {
     claudeCode: boolean;
     cursor: boolean;

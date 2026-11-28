@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { PillCapsule } from './components/PillCapsule';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FullSettingsView } from './components/FullSettingsView';
 import { PillAppLogo } from './components/PillAppLogo';
 import { AstraWakeWordDaemon } from './components/VoiceAgentOverlay';
+import { fetchRealLyrics } from './utils/lyricsService';
 import {
   CALLER_AVATAR_URL,
   DEFAULT_PREFERENCES,
@@ -22,6 +24,7 @@ import {
   BuiltinPillTab,
   ClipboardItem,
   IncomingCallSession,
+  MusicTrack,
   PillPreferences,
   PillTab,
   ReminderTask,
@@ -30,8 +33,9 @@ import {
   VoiceAgentAction,
   WindowsSystemState,
 } from './types/pill';
+import { MediaTrackPayload } from './types/preferences';
 import { configureSoundEngine, playTactilePop } from './utils/audioSynth';
-import { isTabEnabledInPrefs, matchesShortcutCombo } from './utils/customizationLogic';
+import { classifyClipboardPayload, isTabEnabledInPrefs, matchesShortcutCombo } from './utils/customizationLogic';
 import { SPRING_PRESETS } from './utils/springPhysics';
 import { COMPLETE_STYLE_KITS, KIT_ASTRA_STYLES } from './utils/themeAndSliders';
 import { createZipArchive } from './utils/zipBuilder';
@@ -51,10 +55,14 @@ export default function App() {
           : DEFAULT_PREFERENCES.homeWidgets;
       const springPreset = parsed.springPreset ?? DEFAULT_PREFERENCES.springPreset;
       const customSpring = SPRING_PRESETS[springPreset] ?? DEFAULT_PREFERENCES.customSpring;
+      const themeId = parsed.themeId === 'cyberpunk_neon' ? 'win11_cyan' : (parsed.themeId ?? DEFAULT_PREFERENCES.themeId);
       return {
         ...DEFAULT_PREFERENCES,
         ...parsed,
-        stealthAutoHide: parsed.stealthAutoHide ?? DEFAULT_PREFERENCES.stealthAutoHide,
+        themeId,
+        stealthAutoHide: parsed.stealthAutoHide !== undefined ? parsed.stealthAutoHide : true,
+        showNowPlayingInCompactPill: parsed.showNowPlayingInCompactPill !== undefined ? parsed.showNowPlayingInCompactPill : true,
+        privacyMaskEnabled: false,
         revealOnEdgeTouch: parsed.revealOnEdgeTouch ?? DEFAULT_PREFERENCES.revealOnEdgeTouch,
         revealAreaWidth: parsed.revealAreaWidth ?? DEFAULT_PREFERENCES.revealAreaWidth,
         revealAreaHeight: parsed.revealAreaHeight ?? DEFAULT_PREFERENCES.revealAreaHeight,
@@ -113,8 +121,27 @@ export default function App() {
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
   // Productivity Data: Tray, Universal A–Z Clipboard, Notes, Reminders
-  const [trayFiles, setTrayFiles] = useState<TrayFileItem[]>(INITIAL_TRAY_FILES);
-  const [clipboardItems, setClipboardItems] = useState<ClipboardItem[]>(INITIAL_CLIPBOARD_ITEMS);
+  // Start with empty arrays or user-saved data; never force placeholder files on restart
+  const [trayFiles, setTrayFiles] = useState<TrayFileItem[]>(() => {
+    try {
+      const saved = localStorage.getItem('pill_tray_files');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  });
+  const [clipboardItems, setClipboardItems] = useState<ClipboardItem[]>(() => {
+    try {
+      const saved = localStorage.getItem('pill_clipboard_items');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  });
   const [reminders, setReminders] = useState<ReminderTask[]>(INITIAL_REMINDERS);
   const [noteContent, setNoteContent] = useState<string>(() => {
     try {
@@ -129,8 +156,53 @@ export default function App() {
   });
 
   const [wallpaperError, setWallpaperError] = useState(false);
+  const [liveMediaTrack, setLiveMediaTrack] = useState<MediaTrackPayload | null>(null);
+  const liveMediaTrackRef = useRef<MediaTrackPayload | null>(null);
+  liveMediaTrackRef.current = liveMediaTrack;
 
-  const currentTrack = DEMO_TRACKS[trackIndex] ?? DEMO_TRACKS[0];
+  const [liveLyrics, setLiveLyrics] = useState<string[]>([]);
+  const lastFetchedTitleRef = useRef('');
+
+  useEffect(() => {
+    if (liveMediaTrack?.title && liveMediaTrack.title !== lastFetchedTitleRef.current) {
+      lastFetchedTitleRef.current = liveMediaTrack.title;
+      fetchRealLyrics(liveMediaTrack.title, liveMediaTrack.artist || '')
+        .then((lines) => setLiveLyrics(lines))
+        .catch(() => setLiveLyrics([]));
+    } else if (!liveMediaTrack?.title) {
+      lastFetchedTitleRef.current = '';
+      setLiveLyrics([]);
+    }
+  }, [liveMediaTrack?.title, liveMediaTrack?.artist]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('pill_tray_files', JSON.stringify(trayFiles));
+    } catch {}
+  }, [trayFiles]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('pill_clipboard_items', JSON.stringify(clipboardItems));
+    } catch {}
+  }, [clipboardItems]);
+
+  const currentTrack: MusicTrack = liveMediaTrack
+    ? {
+        id: 'live-gsmtc-track',
+        title: liveMediaTrack.title,
+        artist: liveMediaTrack.artist || 'Unknown Artist',
+        album: liveMediaTrack.album || 'Windows Media',
+        durationSec:
+          typeof liveMediaTrack.duration_sec === 'number' && liveMediaTrack.duration_sec > 0
+            ? Math.round(liveMediaTrack.duration_sec)
+            : 180,
+        coverUrl: liveMediaTrack.thumbnail_data_url || DEMO_TRACKS[0].coverUrl,
+        accentHex: '#38bdf8',
+        secondaryHex: '#a78bfa',
+        lyrics: liveLyrics,
+      }
+    : (DEMO_TRACKS[trackIndex] ?? DEMO_TRACKS[0]);
 
   // Sync sound engine profile & volume + persist preferences
   useEffect(() => {
@@ -249,6 +321,19 @@ export default function App() {
           if (savedJson) {
             try {
               const diskPrefs = JSON.parse(savedJson) as Partial<PillPreferences>;
+              if (diskPrefs.themeId === 'cyberpunk_neon') {
+                diskPrefs.themeId = 'win11_cyan';
+                diskPrefs.tileSurfaceStyle = 'fluent_glass';
+                diskPrefs.musicSliderStyle = 'fused_liquid_ribbon';
+                diskPrefs.controlSliderStyle = 'win11_fluent';
+                diskPrefs.iconPack = 'fluent_outline';
+              }
+              if (diskPrefs.stealthAutoHide === undefined) {
+                diskPrefs.stealthAutoHide = true;
+              }
+              if (diskPrefs.showNowPlayingInCompactPill === undefined) {
+                diskPrefs.showNowPlayingInCompactPill = true;
+              }
               setPreferences((prev) => {
                 const merged = { ...prev, ...diskPrefs };
                 try {
@@ -270,6 +355,206 @@ export default function App() {
 
   const updateSystemState = useCallback((patch: Partial<WindowsSystemState>) => {
     setSystemState((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  // Throttled Hardware slider handlers wired to static Tauri invoke
+  const lastVolIpcRef = useRef<number>(0);
+  const pendingVolTimeoutRef = useRef<number | null>(null);
+
+  const handleChangeVolume = useCallback((val: number) => {
+    setVolumeLevel(val);
+    const volScalar = Math.max(0, Math.min(1, val / 100));
+    const now = Date.now();
+    const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+    if (!isTauri) return;
+
+    if (now - lastVolIpcRef.current >= 35) {
+      lastVolIpcRef.current = now;
+      if (pendingVolTimeoutRef.current !== null) {
+        window.clearTimeout(pendingVolTimeoutRef.current);
+        pendingVolTimeoutRef.current = null;
+      }
+      invoke('set_master_volume', {
+        level0To1: volScalar,
+        level_0_to_1: volScalar,
+      }).catch(() => {});
+    } else {
+      if (pendingVolTimeoutRef.current !== null) {
+        window.clearTimeout(pendingVolTimeoutRef.current);
+      }
+      pendingVolTimeoutRef.current = window.setTimeout(() => {
+        lastVolIpcRef.current = Date.now();
+        invoke('set_master_volume', {
+          level0To1: volScalar,
+          level_0_to_1: volScalar,
+        }).catch(() => {});
+        pendingVolTimeoutRef.current = null;
+      }, 40);
+    }
+  }, []);
+
+  const lastBrightnessIpcRef = useRef<number>(0);
+  const pendingBrightnessTimeoutRef = useRef<number | null>(null);
+
+  const handleChangeBrightness = useCallback((val: number) => {
+    setBrightnessLevel(val);
+    const clamped = Math.max(0, Math.min(100, Math.round(val)));
+    const now = Date.now();
+    const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+    if (!isTauri) return;
+
+    if (now - lastBrightnessIpcRef.current >= 50) {
+      lastBrightnessIpcRef.current = now;
+      if (pendingBrightnessTimeoutRef.current !== null) {
+        window.clearTimeout(pendingBrightnessTimeoutRef.current);
+        pendingBrightnessTimeoutRef.current = null;
+      }
+      invoke('set_display_brightness', {
+        levelPct: clamped,
+        level_pct: clamped,
+      }).catch(() => {});
+    } else {
+      if (pendingBrightnessTimeoutRef.current !== null) {
+        window.clearTimeout(pendingBrightnessTimeoutRef.current);
+      }
+      pendingBrightnessTimeoutRef.current = window.setTimeout(() => {
+        lastBrightnessIpcRef.current = Date.now();
+        invoke('set_display_brightness', {
+          levelPct: clamped,
+          level_pct: clamped,
+        }).catch(() => {});
+        pendingBrightnessTimeoutRef.current = null;
+      }, 55);
+    }
+  }, []);
+
+  const handleToggleKeepAwake = useCallback(() => {
+    setKeepAwake((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        import('@tauri-apps/api/core')
+          .then(({ invoke }) => {
+            invoke('set_keep_awake', { enable: next }).catch(() => {});
+          })
+          .catch(() => {});
+      }
+      showTransientToast(
+        next ? 'Keep Awake active (ES_DISPLAY_REQUIRED)' : 'Keep Awake disabled'
+      );
+      return next;
+    });
+  }, [showTransientToast]);
+
+  const handleToggleMicMuted = useCallback(() => {
+    setMicMuted((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        import('@tauri-apps/api/core')
+          .then(({ invoke }) => {
+            invoke('toggle_mic_mute', { mute: next }).catch(() => {});
+          })
+          .catch(() => {});
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleNightLight = useCallback(() => {
+    setNightLight((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        import('@tauri-apps/api/core')
+          .then(({ invoke }) => {
+            invoke<boolean>('toggle_night_light')
+              .then((actual) => {
+                if (typeof actual === 'boolean') {
+                  setNightLight(actual);
+                }
+              })
+              .catch(() => {});
+          })
+          .catch(() => {});
+      }
+      return next;
+    });
+  }, []);
+
+  // Fetch initial hardware states from Windows 11 on startup
+  useEffect(() => {
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      import('@tauri-apps/api/core')
+        .then(({ invoke }) => {
+          invoke<number>('get_display_brightness')
+            .then((b) => {
+              if (typeof b === 'number' && !Number.isNaN(b)) {
+                setBrightnessLevel(b);
+              }
+            })
+            .catch(() => {});
+
+          invoke<any>('get_system_telemetry')
+            .then((telem) => {
+              if (telem) {
+                if (typeof telem.master_volume === 'number' && !Number.isNaN(telem.master_volume)) {
+                  setVolumeLevel(Math.round(telem.master_volume * 100));
+                }
+                if (typeof telem.night_light_enabled === 'boolean') {
+                  setNightLight(telem.night_light_enabled);
+                }
+                const wifiOn = typeof telem.wifi_enabled === 'boolean'
+                  ? telem.wifi_enabled
+                  : (typeof telem.wifiEnabled === 'boolean' ? telem.wifiEnabled : undefined);
+                const wifiSsid = telem.wifi_ssid || telem.wifiSsid;
+                const btOn = typeof telem.bluetooth_enabled === 'boolean'
+                  ? telem.bluetooth_enabled
+                  : (typeof telem.bluetoothEnabled === 'boolean' ? telem.bluetoothEnabled : undefined);
+                const airOn = typeof telem.airplane_mode === 'boolean'
+                  ? telem.airplane_mode
+                  : (typeof telem.airplaneMode === 'boolean' ? telem.airplaneMode : undefined);
+                const bright = typeof telem.brightness_pct === 'number'
+                  ? telem.brightness_pct
+                  : (typeof telem.brightnessPct === 'number' ? telem.brightnessPct : undefined);
+
+                setSystemState((prev) => ({
+                  ...prev,
+                  ...(wifiOn !== undefined ? { wifiEnabled: wifiOn } : {}),
+                  ...(wifiSsid ? { wifiSsid } : {}),
+                  ...(btOn !== undefined ? { bluetoothEnabled: btOn } : {}),
+                  ...(airOn !== undefined ? { airplaneMode: airOn } : {}),
+                }));
+                if (bright !== undefined && !Number.isNaN(bright)) {
+                  setBrightnessLevel(bright);
+                }
+              }
+            })
+            .catch(() => {});
+
+          invoke<boolean>('get_mic_mute')
+            .then((m) => {
+              if (typeof m === 'boolean') {
+                setMicMuted(m);
+              }
+            })
+            .catch(() => {});
+
+          invoke<boolean>('get_dnd_state')
+            .then((d) => {
+              if (typeof d === 'boolean') {
+                setSystemState((prev) => ({ ...prev, dndEnabled: d }));
+              }
+            })
+            .catch(() => {});
+
+          invoke<string>('get_nearby_sharing_mode')
+            .then((mode) => {
+              if (mode === 'off' || mode === 'my_devices' || mode === 'everyone') {
+                setSystemState((prev) => ({ ...prev, nearbyShare: mode }));
+              }
+            })
+            .catch(() => {});
+        })
+        .catch(() => {});
+    }
   }, []);
 
   const summonAstraInPill = useCallback(() => {
@@ -499,11 +784,18 @@ export default function App() {
     }
   }, [noteContent]);
 
-  // 1Hz Media, Timer, Call & Subtle System Telemetry Ticker
+  // 1Hz Media, Timer, Call & Live System Telemetry / GSMTC Ticker
   useEffect(() => {
     const interval = window.setInterval(() => {
       if (isPlaying && preferences.featureFlags.nowPlaying) {
         setTrackProgressSec((prev) => {
+          if (liveMediaTrackRef.current) {
+            // Live GSMTC track active: do not auto-advance demo tracks or wrap to next track
+            if (currentTrack.durationSec > 0 && prev + 1 >= currentTrack.durationSec) {
+              return currentTrack.durationSec;
+            }
+            return prev + 1;
+          }
           if (prev + 1 >= currentTrack.durationSec) {
             setTrackIndex((idx) => (idx + 1) % DEMO_TRACKS.length);
             return 0;
@@ -526,34 +818,148 @@ export default function App() {
         return { ...prev, elapsedSec: prev.elapsedSec + 1 };
       });
 
-      setSystemState((prev) => {
-        const nextDown = prev.wifiEnabled
-          ? Number(
-              Math.max(18.0, Math.min(480.0, prev.netDownMbps + (Math.random() - 0.48) * 22)).toFixed(1)
-            )
-          : 0;
-        const nextUp = prev.wifiEnabled
-          ? Number(
-              Math.max(8.0, Math.min(180.0, prev.netUpMbps + (Math.random() - 0.48) * 9)).toFixed(1)
-            )
-          : 0;
-        return {
-          ...prev,
-          cpuUsagePct: Number(
-            Math.max(2.1, Math.min(24.0, prev.cpuUsagePct + (Math.random() - 0.5) * 1.4)).toFixed(1)
-          ),
-          netDownMbps: nextDown,
-          netUpMbps: nextUp,
-          netPeakDownMbps: Math.max(prev.netPeakDownMbps, nextDown),
-          sessionDownGb: Number((prev.sessionDownGb + nextDown / 8000 / 8).toFixed(2)),
-          netHistoryDown: [...prev.netHistoryDown.slice(-23), nextDown],
-          netHistoryUp: [...prev.netHistoryUp.slice(-23), nextUp],
-        };
-      });
+      if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+        import('@tauri-apps/api/core').then(({ invoke }) => {
+          // Live hardware telemetry poll
+          invoke<any>('get_system_telemetry').then((telem) => {
+            if (telem) {
+              setSystemState((prev) => {
+                const down = typeof telem.netDownMbps === 'number'
+                  ? telem.netDownMbps
+                  : (typeof telem.net_down_mbps === 'number' ? telem.net_down_mbps : prev.netDownMbps);
+                const up = typeof telem.netUpMbps === 'number'
+                  ? telem.netUpMbps
+                  : (typeof telem.net_up_mbps === 'number' ? telem.net_up_mbps : prev.netUpMbps);
+                const cpu = typeof telem.cpuUsagePct === 'number'
+                  ? telem.cpuUsagePct
+                  : (typeof telem.cpu_usage_pct === 'number' ? telem.cpu_usage_pct : prev.cpuUsagePct);
+                const ramUsed = typeof telem.ramUsedGb === 'number'
+                  ? telem.ramUsedGb
+                  : (typeof telem.ram_used_gb === 'number' ? telem.ram_used_gb : prev.systemRamUsedGb);
+                const ramTotal = typeof telem.ramTotalGb === 'number'
+                  ? telem.ramTotalGb
+                  : (typeof telem.ram_total_gb === 'number' ? telem.ram_total_gb : prev.systemRamTotalGb);
+                const pillRam = typeof telem.pillNativeRamMb === 'number'
+                  ? telem.pillNativeRamMb
+                  : (typeof telem.pill_native_ram_mb === 'number' ? telem.pill_native_ram_mb : prev.pillNativeRamMb);
+                const gpu = typeof telem.gpuUsagePct === 'number'
+                  ? telem.gpuUsagePct
+                  : (typeof telem.gpu_usage_pct === 'number' ? telem.gpu_usage_pct : prev.gpuUsagePct);
+                const gpuT = typeof telem.gpuTempC === 'number'
+                  ? telem.gpuTempC
+                  : (typeof telem.gpu_temp_c === 'number' ? telem.gpu_temp_c : prev.gpuTempC);
+                const batt = typeof telem.batteryPct === 'number'
+                  ? telem.batteryPct
+                  : (typeof telem.battery_pct === 'number' ? telem.battery_pct : prev.batteryPct);
+                const isChg = typeof telem.isCharging === 'boolean'
+                  ? telem.isCharging
+                  : (typeof telem.is_charging === 'boolean' ? telem.is_charging : prev.isCharging);
+                const watts = typeof telem.pdWatts === 'number'
+                  ? telem.pdWatts
+                  : (typeof telem.pd_watts === 'number' ? telem.pd_watts : prev.chargingWatts);
+
+                const nextPeak = Math.max(prev.netPeakDownMbps, down);
+                const nextHistoryDown = [...prev.netHistoryDown.slice(-29), down];
+                const nextHistoryUp = [...prev.netHistoryUp.slice(-29), up];
+
+                return {
+                  ...prev,
+                  cpuUsagePct: cpu,
+                  systemRamUsedGb: ramUsed,
+                  systemRamTotalGb: ramTotal,
+                  pillNativeRamMb: pillRam,
+                  gpuUsagePct: gpu,
+                  gpuTempC: gpuT,
+                  batteryPct: batt,
+                  isCharging: isChg,
+                  chargingWatts: watts,
+                  netDownMbps: down,
+                  netUpMbps: up,
+                  netPeakDownMbps: nextPeak,
+                  netHistoryDown: nextHistoryDown,
+                  netHistoryUp: nextHistoryUp,
+                  sessionDownGb: Number((prev.sessionDownGb + down / 8000 / 8).toFixed(2)),
+                  localIpv4: telem.localIpv4 || telem.local_ipv4 || prev.localIpv4,
+                  publicIp: telem.publicIp || telem.public_ip || prev.publicIp,
+                  gatewayIp: telem.gatewayIp || telem.gateway_ip || prev.gatewayIp,
+                  dnsServer: telem.dnsServer || telem.dns_server || prev.dnsServer,
+                  ispName: telem.ispName || telem.isp_name || prev.ispName,
+                  pingMs: typeof telem.pingMs === 'number' ? telem.pingMs : (typeof telem.ping_ms === 'number' ? telem.ping_ms : prev.pingMs),
+                  jitterMs: typeof telem.jitterMs === 'number' ? telem.jitterMs : (typeof telem.jitter_ms === 'number' ? telem.jitter_ms : prev.jitterMs),
+                  wifiEnabled: typeof telem.wifi_enabled === 'boolean'
+                    ? telem.wifi_enabled
+                    : (typeof telem.wifiEnabled === 'boolean' ? telem.wifiEnabled : prev.wifiEnabled),
+                  wifiSsid: telem.wifi_ssid || telem.wifiSsid || prev.wifiSsid,
+                  bluetoothEnabled: typeof telem.bluetooth_enabled === 'boolean'
+                    ? telem.bluetooth_enabled
+                    : (typeof telem.bluetoothEnabled === 'boolean' ? telem.bluetoothEnabled : prev.bluetoothEnabled),
+                  airplaneMode: typeof telem.airplane_mode === 'boolean'
+                    ? telem.airplane_mode
+                    : (typeof telem.airplaneMode === 'boolean' ? telem.airplaneMode : prev.airplaneMode),
+                };
+              });
+
+              if (typeof telem.master_volume === 'number' && !Number.isNaN(telem.master_volume)) {
+                setVolumeLevel(Math.round(telem.master_volume * 100));
+              }
+              if (typeof telem.night_light_enabled === 'boolean') {
+                setNightLight(telem.night_light_enabled);
+              }
+              const bright = typeof telem.brightness_pct === 'number'
+                ? telem.brightness_pct
+                : (typeof telem.brightnessPct === 'number' ? telem.brightnessPct : undefined);
+              if (bright !== undefined && !Number.isNaN(bright)) {
+                setBrightnessLevel(bright);
+              }
+            }
+          }).catch(() => {});
+
+          // Poll active GSMTC session every 1000ms
+          invoke<MediaTrackPayload | null>('get_current_media_track').then((track) => {
+            if (track && track.title) {
+              setLiveMediaTrack(track);
+              if (typeof track.is_playing === 'boolean') {
+                setIsPlaying(track.is_playing);
+              }
+              if (typeof track.position_sec === 'number' && !Number.isNaN(track.position_sec)) {
+                setTrackProgressSec(Math.round(track.position_sec));
+              }
+            } else {
+              setLiveMediaTrack(null);
+            }
+          }).catch(() => {});
+        }).catch(() => {});
+      } else {
+        // Fallback simulation when outside Tauri
+        setSystemState((prev) => {
+          const nextDown = prev.wifiEnabled
+            ? Number(
+                Math.max(18.0, Math.min(480.0, prev.netDownMbps + (Math.random() - 0.48) * 22)).toFixed(1)
+              )
+            : 0;
+          const nextUp = prev.wifiEnabled
+            ? Number(
+                Math.max(8.0, Math.min(180.0, prev.netUpMbps + (Math.random() - 0.48) * 9)).toFixed(1)
+              )
+            : 0;
+          return {
+            ...prev,
+            cpuUsagePct: Number(
+              Math.max(2.1, Math.min(24.0, prev.cpuUsagePct + (Math.random() - 0.5) * 1.4)).toFixed(1)
+            ),
+            netDownMbps: nextDown,
+            netUpMbps: nextUp,
+            netPeakDownMbps: Math.max(prev.netPeakDownMbps, nextDown),
+            sessionDownGb: Number((prev.sessionDownGb + nextDown / 8000 / 8).toFixed(2)),
+            netHistoryDown: [...prev.netHistoryDown.slice(-29), nextDown],
+            netHistoryUp: [...prev.netHistoryUp.slice(-29), nextUp],
+          };
+        });
+      }
     }, 1000);
 
     return () => window.clearInterval(interval);
-  }, [isPlaying, currentTrack.durationSec, preferences.featureFlags.nowPlaying]);
+  }, [isPlaying, currentTrack.durationSec, preferences.featureFlags.nowPlaying, liveMediaTrack]);
 
   const clearAutoHudTimer = () => {
     if (hudTimeoutRef.current !== null) {
@@ -643,10 +1049,21 @@ export default function App() {
     showTransientToast('Downloaded Pill-WinUI3-NativeAOT.zip (Complete C# WinUI 3 + v3 Delta)');
   };
 
+  useEffect(() => {
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      import('@tauri-apps/api/core').then(({ invoke }) => {
+        invoke('fe_log', {
+          msg: `APP_STATE: isExpanded=${isExpanded}, anchor=${preferences.anchorPosition}, stealth=${preferences.stealthAutoHide}, theme=${preferences.themeId}, shape=${preferences.shapeStyle}`,
+        }).catch(() => {});
+      });
+    }
+  }, [isExpanded, preferences.anchorPosition, preferences.stealthAutoHide, preferences.themeId, preferences.shapeStyle]);
+
   // Two-window routing support for Tauri & Web Preview
   const [isSettingsWindow, setIsSettingsWindow] = useState(() => {
     if (typeof window === 'undefined') return false;
     return (
+      (window as any).__IS_SETTINGS_WINDOW__ === true ||
       window.location.search.includes('settings') ||
       window.location.hash.includes('settings')
     );
@@ -763,22 +1180,66 @@ export default function App() {
         // Clipboard Item Added
         const u4 = await listen<any>('pill://clipboard-item-added', (event) => {
           if (event.payload) {
-            setClipboardItems((prev) => [
-              {
-                id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                text: event.payload.text || '',
-                source: event.payload.source || 'Windows Clipboard',
-                copiedAt: 'Just now',
-                pinned: false,
-                category: event.payload.category || 'text',
-                badgeCode: (event.payload.category || 'text').toUpperCase().slice(0, 3),
-                fileSizeLabel: event.payload.file_size_label || `${event.payload.text?.length || 0} B`,
-              },
-              ...prev,
-            ]);
+            const raw = event.payload;
+            const meta = classifyClipboardPayload(raw.text || '', raw.category);
+            setClipboardItems((prev) => {
+              const isDupe = prev[0] && (
+                raw.category === 'image'
+                  ? (raw.preview_image_data_url && prev[0].previewImageUrl === raw.preview_image_data_url)
+                  : (prev[0].text === raw.text)
+              );
+              if (isDupe) return prev;
+              const cat = raw.category || meta.category || 'text';
+              return [
+                {
+                  id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  text: raw.text || (raw.category === 'image' ? 'Captured Image Snip' : ''),
+                  source: raw.source || 'Windows Clipboard',
+                  copiedAt: 'Just now',
+                  pinned: false,
+                  category: cat,
+                  badgeCode: raw.badge_code || meta.badgeCode || (raw.category === 'image' ? 'IMG' : 'TXT'),
+                  fileSizeLabel: raw.file_size_label || `${raw.text?.length || 0} B`,
+                  previewImageUrl: raw.preview_image_data_url || raw.previewImageUrl,
+                  accentHex: meta.accentHex,
+                },
+                ...prev,
+              ];
+            });
           }
         });
         unlistenList.push(u4);
+
+        // Fetch initial clipboard snapshot from host OS
+        invoke<any>('read_system_clipboard').then((item) => {
+          if (item && (item.text || item.preview_image_data_url)) {
+            const meta = classifyClipboardPayload(item.text || '', item.category);
+            setClipboardItems((prev) => {
+              const isDupe = prev.some((c) => (
+                item.category === 'image'
+                  ? (item.preview_image_data_url && c.previewImageUrl === item.preview_image_data_url)
+                  : (c.text === item.text)
+              ));
+              if (isDupe) return prev;
+              const cat = item.category || meta.category || 'text';
+              return [
+                {
+                  id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  text: item.text || (item.category === 'image' ? 'Captured Image Snip' : ''),
+                  source: item.source || 'Windows Clipboard',
+                  copiedAt: 'Just now',
+                  pinned: false,
+                  category: cat,
+                  badgeCode: item.badge_code || meta.badgeCode || (item.category === 'image' ? 'IMG' : 'TXT'),
+                  fileSizeLabel: item.file_size_label || `${item.text?.length || 0} B`,
+                  previewImageUrl: item.preview_image_data_url,
+                  accentHex: meta.accentHex,
+                },
+                ...prev,
+              ];
+            });
+          }
+        }).catch(() => {});
 
         // Privacy cloak sync
         await invoke('apply_privacy_cloak', {
@@ -793,6 +1254,27 @@ export default function App() {
       unlistenList.forEach((un) => un());
     };
   }, [summonAstraInPill]);
+
+  // Re-evaluate and apply OS privacy cloak reactively whenever privacy mask, public HUD, or pill expansion states change
+  useEffect(() => {
+    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+      import('@tauri-apps/api/core').then(({ invoke }) => {
+        invoke('apply_privacy_cloak', {
+          privacyMaskEnabled: preferences.privacyMaskEnabled,
+          privacy_mask_enabled: preferences.privacyMaskEnabled,
+          publicPassthroughHud: preferences.privacyPublicPassthroughHud,
+          public_passthrough_hud: preferences.privacyPublicPassthroughHud,
+          isCollapsedPublicHudOnly: !isExpanded && !isVoiceAgentOpen,
+          is_collapsed_public_hud_only: !isExpanded && !isVoiceAgentOpen,
+        }).catch(() => {});
+      }).catch(() => {});
+    }
+  }, [
+    preferences.privacyMaskEnabled,
+    preferences.privacyPublicPassthroughHud,
+    isExpanded,
+    isVoiceAgentOpen,
+  ]);
 
   // Standalone Settings Window Mode
   if (isSettingsWindow || isSettingsModalOpen) {
@@ -880,7 +1362,11 @@ export default function App() {
           playTactilePop('collapse');
           if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
             import('@tauri-apps/api/core').then(({ invoke }) => {
-              invoke('open_settings_window').catch(() => {});
+              invoke('open_settings_window').catch(() => {
+                setIsSettingsModalOpen(true);
+              });
+            }).catch(() => {
+              setIsSettingsModalOpen(true);
             });
           } else {
             setIsSettingsModalOpen(true);
@@ -896,17 +1382,63 @@ export default function App() {
         onExecuteAgentActions={executeVoiceAgentActions}
         currentTrack={currentTrack}
         isPlaying={isPlaying}
+        hasLiveMedia={Boolean(liveMediaTrack)}
         trackProgressSec={trackProgressSec}
-        onTogglePlay={() => setIsPlaying((v) => !v)}
+        onTogglePlay={() => {
+          setIsPlaying((v) => {
+            const next = !v;
+            if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+              import('@tauri-apps/api/core').then(({ invoke }) => {
+                invoke('media_control_action', {
+                  action: 'play_pause',
+                  seekSec: null,
+                  seek_sec: null,
+                }).catch(() => {});
+              }).catch(() => {});
+            }
+            return next;
+          });
+        }}
         onPrevTrack={() => {
-          setTrackIndex((idx) => (idx - 1 + DEMO_TRACKS.length) % DEMO_TRACKS.length);
           setTrackProgressSec(0);
+          if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+            import('@tauri-apps/api/core').then(({ invoke }) => {
+              invoke('media_control_action', {
+                action: 'previous',
+                seekSec: null,
+                seek_sec: null,
+              }).catch(() => {});
+            }).catch(() => {});
+          } else {
+            setTrackIndex((idx) => (idx - 1 + DEMO_TRACKS.length) % DEMO_TRACKS.length);
+          }
         }}
         onNextTrack={() => {
-          setTrackIndex((idx) => (idx + 1) % DEMO_TRACKS.length);
           setTrackProgressSec(0);
+          if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+            import('@tauri-apps/api/core').then(({ invoke }) => {
+              invoke('media_control_action', {
+                action: 'next',
+                seekSec: null,
+                seek_sec: null,
+              }).catch(() => {});
+            }).catch(() => {});
+          } else {
+            setTrackIndex((idx) => (idx + 1) % DEMO_TRACKS.length);
+          }
         }}
-        onSeekTrack={(sec) => setTrackProgressSec(sec)}
+        onSeekTrack={(sec) => {
+          setTrackProgressSec(sec);
+          if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+            import('@tauri-apps/api/core').then(({ invoke }) => {
+              invoke('media_control_action', {
+                action: 'seek',
+                seekSec: sec,
+                seek_sec: sec,
+              }).catch(() => {});
+            }).catch(() => {});
+          }
+        }}
         audioDevice={audioDevice}
         onChangeAudioDevice={(dev) => {
           setAudioDevice(dev);
@@ -923,9 +1455,9 @@ export default function App() {
         onUpdateSystemState={updateSystemState}
         transientHud={transientHud}
         volumeLevel={volumeLevel}
-        onChangeVolume={(val) => setVolumeLevel(val)}
+        onChangeVolume={handleChangeVolume}
         brightnessLevel={brightnessLevel}
-        onChangeBrightness={(val) => setBrightnessLevel(val)}
+        onChangeBrightness={handleChangeBrightness}
         callSession={callSession}
         onAcceptCall={() => {
           setCallSession((prev) => (prev ? { ...prev, isAccepted: true } : null));
@@ -954,19 +1486,11 @@ export default function App() {
           );
         }}
         keepAwake={keepAwake}
-        onToggleKeepAwake={() => {
-          setKeepAwake((v) => {
-            const next = !v;
-            showTransientToast(
-              next ? 'Keep Awake active (ES_DISPLAY_REQUIRED)' : 'Keep Awake disabled'
-            );
-            return next;
-          });
-        }}
+        onToggleKeepAwake={handleToggleKeepAwake}
         micMuted={micMuted}
-        onToggleMicMuted={() => setMicMuted((v) => !v)}
+        onToggleMicMuted={handleToggleMicMuted}
         nightLight={nightLight}
-        onToggleNightLight={() => setNightLight((v) => !v)}
+        onToggleNightLight={handleToggleNightLight}
         onTriggerQuickActionToast={showTransientToast}
         trayFiles={trayFiles}
         onAddTrayFiles={(incoming) =>

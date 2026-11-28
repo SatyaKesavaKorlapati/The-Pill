@@ -10,8 +10,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
-    WS_BORDER, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_THICKFRAME,
+    GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, WS_EX_NOACTIVATE,
 };
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -60,6 +59,7 @@ pub fn read_preferences_from_disk() -> Option<String> {
 
 pub fn configure_pill_overlay_window(window: &WebviewWindow) -> Arc<Mutex<PillHitState>> {
     let hwnd_raw = window.hwnd().unwrap().0;
+    let _ = std::fs::write("d:\\Pill\\main_hwnd.txt", format!("HWND: 0x{:X}\n", hwnd_raw as usize));
     let hwnd = HWND(hwnd_raw as _);
     let scale = window.scale_factor().unwrap_or(1.0);
 
@@ -67,20 +67,6 @@ pub fn configure_pill_overlay_window(window: &WebviewWindow) -> Arc<Mutex<PillHi
     let stage_w = (960.0 * scale) as i32;
     let stage_h = (600.0 * scale) as i32;
     let win_x = (screen_w - stage_w) / 2;
-
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("d:\\Pill\\events.log")
-    {
-        use std::io::Write;
-        let _ = writeln!(
-            f,
-            "CONFIGURE PILL: HWND=0x{:X}, scale={}, screen_w={}, stage_w={}, stage_h={}, win_x={}",
-            hwnd_raw as usize, scale, screen_w, stage_w, stage_h, win_x
-        );
-        let _ = f.flush();
-    }
 
     unsafe {
         // Completely remove Windows 11 DWM window border and prevent corner rounding artifacts
@@ -99,24 +85,10 @@ pub fn configure_pill_overlay_window(window: &WebviewWindow) -> Arc<Mutex<PillHi
             std::mem::size_of_val(&corner_pref) as u32,
         );
 
-        // Completely strip any standard Win32 window border styles
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        SetWindowLongPtrW(
-            hwnd,
-            GWL_STYLE,
-            style & !(WS_BORDER.0 as isize) & !(WS_THICKFRAME.0 as isize) & !(WS_DLGFRAME.0 as isize),
-        );
-
-        // Strip taskbar footprint
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(
-            hwnd,
-            GWL_EXSTYLE,
-            ex_style
-                | (WS_EX_TOOLWINDOW.0 as isize)
-                | (WS_EX_TOPMOST.0 as isize),
-        );
-
+        use windows::Win32::UI::WindowsAndMessaging::{
+            ShowWindow, SW_SHOW, SetWindowPos, HWND_TOPMOST, SWP_SHOWWINDOW, SWP_NOACTIVATE,
+        };
+        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -124,7 +96,7 @@ pub fn configure_pill_overlay_window(window: &WebviewWindow) -> Arc<Mutex<PillHi
             0,
             stage_w,
             stage_h,
-            windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
         );
     }
 
@@ -205,7 +177,18 @@ pub fn configure_pill_overlay_window(window: &WebviewWindow) -> Arc<Mutex<PillHi
                     let pill_top = st.window_y + (st.rect.y * s) as i32 - pad;
                     let pill_bottom = st.window_y + ((st.rect.y + st.rect.height) * s) as i32 + pad;
 
+                    let lbutton_down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 };
+                    let rbutton_down = unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
+                    let is_mouse_down = lbutton_down || rbutton_down;
+
+                    // Allow incoming file drag from desktop/explorer to hit the top pill drop zone
+                    let is_incoming_drag = lbutton_down
+                        && pt.y <= 75
+                        && pt.x >= (st.window_x + (120.0 * s) as i32)
+                        && pt.x <= (st.window_x + (840.0 * s) as i32);
+
                     let inside = st.force_interactive
+                        || is_incoming_drag
                         || (pt.x >= pill_left
                             && pt.x <= pill_right
                             && pt.y >= pill_top
@@ -219,11 +202,6 @@ pub fn configure_pill_overlay_window(window: &WebviewWindow) -> Arc<Mutex<PillHi
                         let _ = win_clone.emit("pill://cursor-entered-pill", ());
                     }
                     was_inside = inside;
-
-                    // Detect global outside click when cursor is outside the pill
-                    let lbutton_down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 };
-                    let rbutton_down = unsafe { GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
-                    let is_mouse_down = lbutton_down || rbutton_down;
 
                     let outside_stage = pt.x < st.window_x
                         || pt.x > st.window_x + (960.0 * s) as i32
@@ -263,11 +241,15 @@ pub fn update_pill_hit_rect(
 
 #[tauri::command]
 pub fn set_pill_force_interactive(
+    app: AppHandle,
     state: tauri::State<'_, Arc<Mutex<PillHitState>>>,
     force: bool,
 ) -> Result<(), String> {
     if let Ok(mut st) = state.lock() {
         st.force_interactive = force;
+    }
+    if let Some(win) = app.get_webview_window("main-pill") {
+        let _ = win.set_ignore_cursor_events(!force);
     }
     Ok(())
 }
@@ -292,6 +274,8 @@ pub fn set_pill_focusable(app: AppHandle, focusable: bool) -> Result<(), String>
 #[tauri::command]
 pub fn open_settings_window(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("settings-window") {
+        let _ = win.eval("window.__IS_SETTINGS_WINDOW__ = true; window.location.hash = '#settings';");
+        let _ = win.set_always_on_top(true);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -299,19 +283,19 @@ pub fn open_settings_window(app: AppHandle) -> Result<(), String> {
             let hwnd = HWND(hwnd_raw.0 as _);
             unsafe {
                 use windows::Win32::UI::WindowsAndMessaging::{
-                    BringWindowToTop, SetForegroundWindow, SetWindowPos, ShowWindow, SW_RESTORE,
-                    SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+                    BringWindowToTop, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST,
+                    SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
                 };
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetWindowPos(
                     hwnd,
-                    HWND(std::ptr::null_mut()),
+                    HWND_TOPMOST,
                     0,
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
                 );
                 let _ = BringWindowToTop(hwnd);
                 let _ = SetForegroundWindow(hwnd);
@@ -321,19 +305,40 @@ pub fn open_settings_window(app: AppHandle) -> Result<(), String> {
         let builder = tauri::WebviewWindowBuilder::new(
             &app,
             "settings-window",
-            tauri::WebviewUrl::App("index.html#settings".into()),
+            tauri::WebviewUrl::App("index.html".into()),
         )
-        .title("Pill Settings")
-        .inner_size(920.0, 680.0)
+        .title("Pill Settings & Customization")
+        .inner_size(960.0, 720.0)
         .center()
         .resizable(true)
-        .decorations(false)
+        .decorations(true)
         .transparent(false)
-        .shadow(false);
+        .shadow(true)
+        .always_on_top(true)
+        .initialization_script("window.__IS_SETTINGS_WINDOW__ = true; window.location.hash = '#settings';");
 
-        if let Ok(win) = builder.build() {
-            let _ = win.show();
-            let _ = win.set_focus();
+        match builder.build() {
+            Ok(win) => {
+                let _ = win.eval("window.__IS_SETTINGS_WINDOW__ = true; window.location.hash = '#settings';");
+                let _ = win.show();
+                let _ = win.set_focus();
+                if let Ok(hwnd_raw) = win.hwnd() {
+                    let hwnd = HWND(hwnd_raw.0 as _);
+                    unsafe {
+                        use windows::Win32::UI::WindowsAndMessaging::{
+                            BringWindowToTop, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+                        };
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let _ = BringWindowToTop(hwnd);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = std::fs::write("d:\\Pill\\settings_err.log", format!("Settings build error: {:?}", e));
+                return Err(e.to_string());
+            }
         }
     }
     Ok(())

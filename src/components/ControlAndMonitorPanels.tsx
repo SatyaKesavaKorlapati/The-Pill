@@ -181,6 +181,130 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
   const [playgroundMode, setPlaygroundMode] = useState(false);
   const [draggedTileId, setDraggedTileId] = useState<ControlTileId | null>(null);
 
+  // Live hardware state for drill-down submenus
+  const [scannedWifiNetworks, setScannedWifiNetworks] = useState<Array<{
+    ssid: string;
+    signal_bars: number;
+    freq_ghz: number;
+    is_secured: boolean;
+  }>>([]);
+  const [pairedBtDevices, setPairedBtDevices] = useState<Array<{
+    name: string;
+    id: string;
+    is_connected: boolean;
+    battery_pct?: number;
+    batteryPct?: number;
+  }>>([]);
+  const [castDevices, setCastDevices] = useState<Array<{
+    id: string;
+    name: string;
+    protocol: string;
+  }>>([]);
+  const [audioEndpoints, setAudioEndpoints] = useState<Array<{
+    id: string;
+    name: string;
+    is_default: boolean;
+  }>>([]);
+  const [appAudioSessions, setAppAudioSessions] = useState<Array<{
+    pid: number;
+    name: string;
+    volume: number;
+    muted: boolean;
+  }>>([]);
+  const [spatialAudioMode, setSpatialAudioMode] = useState<string>('off');
+
+  const safeInvoke = async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T | null> => {
+    try {
+      const isTauri =
+        typeof window !== 'undefined' &&
+        ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+      if (!isTauri) return null;
+      const { invoke } = await import('@tauri-apps/api/core');
+      return await invoke<T>(cmd, args);
+    } catch (err) {
+      console.warn(`[Tauri safeInvoke ${cmd}]`, err);
+      return null;
+    }
+  };
+
+  // Initial hardware synchronization on mount
+  useEffect(() => {
+    let active = true;
+    safeInvoke<any>('get_wifi_details').then((details) => {
+      if (active && details && typeof details.is_enabled === 'boolean') {
+        onUpdateSystemState({
+          wifiEnabled: details.is_enabled,
+          wifiSsid: details.ssid || systemState.wifiSsid,
+        });
+      }
+    });
+    safeInvoke<string>('get_nearby_sharing_mode').then((mode) => {
+      if (active && (mode === 'off' || mode === 'my_devices' || mode === 'everyone')) {
+        onUpdateSystemState({ nearbyShare: mode });
+      }
+    });
+    safeInvoke<string>('get_spatial_audio_mode').then((mode) => {
+      if (active && typeof mode === 'string') {
+        setSpatialAudioMode(mode);
+        onUpdateSystemState({ spatialAudio: mode !== 'off' });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Submenu query trigger on open
+  useEffect(() => {
+    let active = true;
+    if (submenu === 'wifi') {
+      safeInvoke<any[]>('scan_wifi_networks').then((list) => {
+        if (active && Array.isArray(list) && list.length > 0) {
+          setScannedWifiNetworks(list);
+        }
+      });
+    } else if (submenu === 'bluetooth') {
+      safeInvoke<any[]>('get_paired_bluetooth_devices').then((list) => {
+        if (active && Array.isArray(list) && list.length > 0) {
+          setPairedBtDevices(list);
+        }
+      });
+    } else if (submenu === 'cast') {
+      safeInvoke<any[]>('get_cast_devices').then((list) => {
+        if (active && Array.isArray(list) && list.length > 0) {
+          setCastDevices(list);
+        }
+      });
+    } else if (submenu === 'sound_mixer') {
+      safeInvoke<any[]>('get_audio_endpoints').then((list) => {
+        if (active && Array.isArray(list) && list.length > 0) {
+          setAudioEndpoints(list);
+        }
+      });
+      safeInvoke<any[]>('get_app_volume_sessions').then((list) => {
+        if (active && Array.isArray(list) && list.length > 0) {
+          setAppAudioSessions(list);
+        }
+      });
+      safeInvoke<string>('get_spatial_audio_mode').then((mode) => {
+        if (active && typeof mode === 'string') {
+          setSpatialAudioMode(mode);
+        }
+      });
+    }
+    return () => {
+      active = false;
+    };
+  }, [submenu]);
+
+  const handleVolumeChange = (val: number) => {
+    onChangeVolume(val);
+  };
+
+  const handleBrightnessChange = (val: number) => {
+    onChangeBrightness(val);
+  };
+
   const palette = resolveThemePalette(
     preferences.themeId,
     preferences.customPrimaryHex,
@@ -290,7 +414,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
       case 'airplane':
         return systemState.airplaneMode ? 'Radios Off' : 'Off';
       case 'accessibility':
-        return systemState.liveCaptions || systemState.accessibilityColorFilter ? 'Active' : 'Menu';
+        return isTileActive('accessibility') ? 'Active' : 'Menu';
       case 'saver':
         return systemState.batterySaver ? 'Saving power' : 'Balanced';
       case 'captions':
@@ -312,7 +436,9 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
           ? 'Extend'
           : systemState.projectMode === 'duplicate'
             ? 'Duplicate'
-            : 'PC only';
+            : systemState.projectMode === 'second_only'
+              ? 'Second screen'
+              : 'PC only';
       case 'dnd':
         return systemState.dndEnabled ? 'Quiet On' : 'Off';
       case 'spatial':
@@ -326,8 +452,8 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
     }
   };
 
-  const handleTileToggle = (id: ControlTileId) => {
-    if (id === 'accessibility' && preferences.featureFlags.controlSubmenuChevrons) {
+  const handleTileToggle = async (id: ControlTileId) => {
+    if (id === 'accessibility') {
       playTactilePop('tab');
       setSubmenu('accessibility');
       return;
@@ -347,71 +473,174 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
     playTactilePop(nextActive ? 'toggleOn' : 'toggleOff');
 
     switch (id) {
-      case 'wifi':
-        onUpdateSystemState({ wifiEnabled: !systemState.wifiEnabled, airplaneMode: false });
+      case 'wifi': {
+        const nextEnable = !systemState.wifiEnabled || systemState.airplaneMode;
+        onUpdateSystemState({ wifiEnabled: nextEnable, airplaneMode: false });
+        try {
+          const res = await safeInvoke<boolean>('toggle_wifi_radio', { enable: nextEnable });
+          if (res) {
+            const details = await safeInvoke<any>('get_wifi_details');
+            if (details) {
+              onUpdateSystemState({
+                wifiEnabled: true,
+                airplaneMode: false,
+                wifiSsid: details.ssid || systemState.wifiSsid || 'Connected',
+              });
+            }
+          } else if (res === false) {
+            onUpdateSystemState({ wifiEnabled: false, wifiSsid: '' });
+          }
+        } catch (e) {
+          console.warn('wifi toggle failed:', e);
+        }
         break;
-      case 'bluetooth':
-        onUpdateSystemState({ bluetoothEnabled: !systemState.bluetoothEnabled });
+      }
+      case 'bluetooth': {
+        const nextEnable = !systemState.bluetoothEnabled;
+        onUpdateSystemState({ bluetoothEnabled: nextEnable });
+        try {
+          const res = await safeInvoke<boolean>('toggle_bluetooth_radio', { enable: nextEnable });
+          if (res) {
+            const devs = await safeInvoke<any[]>('get_paired_bluetooth_devices');
+            const conn = devs?.find((d) => d.is_connected)?.name;
+            if (conn) {
+              onUpdateSystemState({ bluetoothEnabled: true, bluetoothDevice: conn });
+            }
+          } else if (res === false) {
+            onUpdateSystemState({ bluetoothEnabled: false, bluetoothDevice: '' });
+          }
+        } catch (e) {
+          console.warn('bluetooth toggle failed:', e);
+        }
         break;
-      case 'airplane':
+      }
+      case 'airplane': {
+        const nextEnable = !systemState.airplaneMode;
         onUpdateSystemState({
-          airplaneMode: !systemState.airplaneMode,
-          wifiEnabled: systemState.airplaneMode,
+          airplaneMode: nextEnable,
+          wifiEnabled: !nextEnable,
+          bluetoothEnabled: !nextEnable,
         });
+        try {
+          await safeInvoke('toggle_airplane_mode', { enable: nextEnable });
+        } catch (e) {
+          console.warn('airplane toggle failed:', e);
+        }
         break;
-      case 'accessibility':
-        onUpdateSystemState({ liveCaptions: !systemState.liveCaptions });
-        break;
-      case 'saver':
+      }
+      case 'saver': {
+        const nextEnable = !systemState.batterySaver;
         onUpdateSystemState({
-          batterySaver: !systemState.batterySaver,
-          powerMode: !systemState.batterySaver ? 'efficiency' : 'balanced',
+          batterySaver: nextEnable,
+          powerMode: nextEnable ? 'efficiency' : 'balanced',
         });
+        try {
+          await safeInvoke('toggle_energy_saver', { enable: nextEnable });
+          await safeInvoke('get_energy_saver_status');
+        } catch (e) {
+          console.warn('saver toggle failed:', e);
+        }
         break;
-      case 'captions':
-        onUpdateSystemState({ liveCaptions: !systemState.liveCaptions });
+      }
+      case 'captions': {
+        const nextEnable = !systemState.liveCaptions;
+        onUpdateSystemState({ liveCaptions: nextEnable });
+        try {
+          await safeInvoke('toggle_live_captions', { enable: nextEnable });
+        } catch (e) {
+          console.warn('captions toggle failed:', e);
+        }
         break;
-      case 'nightlight':
+      }
+      case 'nightlight': {
         onToggleNightLight();
         break;
-      case 'hotspot':
-        onUpdateSystemState({ hotspotEnabled: !systemState.hotspotEnabled });
+      }
+      case 'hotspot': {
+        const nextEnable = !systemState.hotspotEnabled;
+        onUpdateSystemState({ hotspotEnabled: nextEnable });
+        try {
+          await safeInvoke('toggle_mobile_hotspot', { enable: nextEnable });
+        } catch (e) {
+          console.warn('hotspot toggle failed:', e);
+        }
         break;
-      case 'nearby':
-        onUpdateSystemState({
-          nearbyShare:
-            systemState.nearbyShare === 'off'
-              ? 'my_devices'
-              : systemState.nearbyShare === 'my_devices'
-                ? 'everyone'
-                : 'off',
-        });
+      }
+      case 'nearby': {
+        const nextMode =
+          systemState.nearbyShare === 'off'
+            ? 'my_devices'
+            : systemState.nearbyShare === 'my_devices'
+              ? 'everyone'
+              : 'off';
+        onUpdateSystemState({ nearbyShare: nextMode });
+        try {
+          await safeInvoke('set_nearby_sharing_mode', { mode: nextMode });
+        } catch (e) {
+          console.warn('nearby toggle failed:', e);
+        }
         break;
-      case 'cast':
+      }
+      case 'cast': {
         onUpdateSystemState({
           castDevice: systemState.castDevice ? null : AVAILABLE_CAST_DISPLAYS[0].name,
         });
+        try {
+          await safeInvoke('trigger_cast_flyout');
+        } catch (e) {
+          console.warn('cast flyout failed:', e);
+        }
         break;
-      case 'project':
-        onUpdateSystemState({
-          projectMode: systemState.projectMode === 'extend' ? 'pc_only' : 'extend',
-        });
+      }
+      case 'project': {
+        const nextMode = systemState.projectMode === 'extend' ? 'pc_only' : 'extend';
+        onUpdateSystemState({ projectMode: nextMode });
+        try {
+          await safeInvoke('set_project_mode', { mode: nextMode });
+        } catch (e) {
+          console.warn('project mode failed:', e);
+        }
         break;
-      case 'dnd':
-        onUpdateSystemState({ dndEnabled: !systemState.dndEnabled });
+      }
+      case 'dnd': {
+        const nextEnable = !systemState.dndEnabled;
+        onUpdateSystemState({ dndEnabled: nextEnable });
+        try {
+          await safeInvoke('set_dnd_mode', { enable: nextEnable });
+        } catch (e) {
+          console.warn('dnd toggle failed:', e);
+        }
         break;
-      case 'spatial':
-        onUpdateSystemState({ spatialAudio: !systemState.spatialAudio });
+      }
+      case 'spatial': {
+        const nextActive = !systemState.spatialAudio;
+        const nextMode = nextActive ? 'dolby_atmos' : 'off';
+        onUpdateSystemState({ spatialAudio: nextActive });
+        setSpatialAudioMode(nextMode);
+        try {
+          await safeInvoke('set_spatial_audio_mode', { mode: nextMode });
+        } catch (e) {
+          console.warn('spatial audio failed:', e);
+        }
         break;
-      case 'mic':
+      }
+      case 'mic': {
         onToggleMicMuted();
         break;
-      case 'awake':
+      }
+      case 'awake': {
         onToggleKeepAwake();
         break;
-      case 'snip':
+      }
+      case 'snip': {
         onTriggerToast('Windows Rectangular Snipping Overlay launched');
+        try {
+          await safeInvoke('launch_screen_snip');
+        } catch (e) {
+          console.warn('screen snip failed:', e);
+        }
         break;
+      }
     }
   };
 
@@ -491,15 +720,39 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
           {(submenu === 'wifi' || submenu === 'bluetooth') && (
             <button
               type="button"
-              onClick={() => {
+              onClick={async () => {
                 playTactilePop('toggleOn');
                 if (submenu === 'wifi') {
+                  const nextEnable = !systemState.wifiEnabled;
                   onUpdateSystemState({
-                    wifiEnabled: !systemState.wifiEnabled,
+                    wifiEnabled: nextEnable,
                     airplaneMode: false,
                   });
+                  try {
+                    const res = await safeInvoke<boolean>('toggle_wifi_radio', { enable: nextEnable });
+                    if (res) {
+                      const details = await safeInvoke<any>('get_wifi_details');
+                      if (details?.ssid) {
+                        onUpdateSystemState({
+                          wifiEnabled: true,
+                          airplaneMode: false,
+                          wifiSsid: details.ssid,
+                        });
+                      }
+                    } else if (res === false) {
+                      onUpdateSystemState({ wifiEnabled: false, wifiSsid: '' });
+                    }
+                  } catch (e) {
+                    console.warn(e);
+                  }
                 } else {
-                  onUpdateSystemState({ bluetoothEnabled: !systemState.bluetoothEnabled });
+                  const nextEnable = !systemState.bluetoothEnabled;
+                  onUpdateSystemState({ bluetoothEnabled: nextEnable });
+                  try {
+                    await safeInvoke('toggle_bluetooth_radio', { enable: nextEnable });
+                  } catch (e) {
+                    console.warn(e);
+                  }
                 }
               }}
               style={
@@ -522,11 +775,25 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
 
         {submenu === 'wifi' && (
           <div className="flex-1 overflow-y-auto pill-scroll space-y-1.5 pr-1">
-            {AVAILABLE_WIFI_NETWORKS.map((net) => {
-              const connected = systemState.wifiEnabled && systemState.wifiSsid === net.ssid;
+            {(scannedWifiNetworks.length > 0 ? scannedWifiNetworks : AVAILABLE_WIFI_NETWORKS).map((net) => {
+              const ssid = net.ssid;
+              const connected = systemState.wifiEnabled && systemState.wifiSsid === ssid;
+              const signalPct =
+                'signalPct' in net
+                  ? (net as any).signalPct
+                  : Math.min(100, Math.max(10, ((net as any).signal_bars ?? 3) * 25));
+              const band =
+                'band' in net
+                  ? (net as any).band
+                  : (net as any).freq_ghz
+                    ? `${Number((net as any).freq_ghz).toFixed(1)} GHz`
+                    : '2.4 GHz';
+              const isSecured =
+                'secured' in net ? (net as any).secured : Boolean((net as any).is_secured);
+
               return (
                 <div
-                  key={net.ssid}
+                  key={ssid}
                   className={`flex items-center justify-between px-3 py-2 rounded-xl border transition-colors ${subCardClass(
                     connected
                   )}`}
@@ -538,25 +805,30 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                     />
                     <div className="min-w-0">
                       <div className="text-xs font-semibold truncate flex items-center gap-1.5">
-                        <span>{net.ssid}</span>
-                        {net.secured && <Lock className={`w-2.5 h-2.5 ${subMutedText}`} />}
+                        <span>{ssid}</span>
+                        {isSecured && <Lock className={`w-2.5 h-2.5 ${subMutedText}`} />}
                       </div>
                       <div className={`text-[10px] ${subMutedText} font-mono tabular-nums`}>
-                        {connected ? 'Connected, secured' : 'Available'} · {net.band} ·{' '}
-                        {net.signalPct}%
+                        {connected ? 'Connected, secured' : 'Available'} · {band} ·{' '}
+                        {signalPct}%
                       </div>
                     </div>
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       playTactilePop('confirm');
+                      try {
+                        await safeInvoke('connect_wifi_network', { ssid });
+                      } catch (e) {
+                        console.warn(e);
+                      }
                       onUpdateSystemState({
                         wifiEnabled: true,
                         airplaneMode: false,
-                        wifiSsid: net.ssid,
+                        wifiSsid: ssid,
                       });
-                      onTriggerToast(`Connected to ${net.ssid}`);
+                      onTriggerToast(`Connected to ${ssid}`);
                     }}
                     style={connected ? { backgroundColor: palette.primaryHex } : undefined}
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap ${subBtnClass(
@@ -573,60 +845,78 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
 
         {submenu === 'bluetooth' && (
           <div className="flex-1 overflow-y-auto pill-scroll space-y-1.5 pr-1">
-            {btDevices.map((dev) => (
-              <div
-                key={dev.name}
-                className={`flex items-center justify-between px-3 py-2 rounded-xl border transition-colors ${subCardClass(
-                  dev.connected && systemState.bluetoothEnabled
-                )}`}
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <Bluetooth
-                    className="w-4 h-4 shrink-0"
-                    style={{
-                      color:
-                        dev.connected && systemState.bluetoothEnabled
-                          ? palette.primaryHex
-                          : '#94a3b8',
-                    }}
-                  />
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold truncate">{dev.name}</div>
-                    <div className={`text-[10px] ${subMutedText} font-mono tabular-nums`}>
-                      {dev.category}
-                      {dev.batteryPct !== undefined ? ` · Battery ${dev.batteryPct}%` : ''}
-                    </div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const nextConn = !dev.connected;
-                    playTactilePop(nextConn ? 'toggleOn' : 'toggleOff');
-                    const nextList = btDevices.map((d) =>
-                      d.name === dev.name ? { ...d, connected: nextConn } : d
-                    );
-                    setBtDevices(nextList);
-                    const primaryConnected =
-                      nextList.find((d) => d.connected)?.name ?? 'Not connected';
-                    onUpdateSystemState({
-                      bluetoothEnabled: true,
-                      bluetoothDevice: primaryConnected,
-                    });
-                  }}
-                  style={
-                    dev.connected && systemState.bluetoothEnabled
-                      ? { backgroundColor: palette.primaryHex }
-                      : undefined
-                  }
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap ${subBtnClass(
-                    dev.connected && systemState.bluetoothEnabled
+            {(pairedBtDevices.length > 0 ? pairedBtDevices : btDevices).map((dev) => {
+              const devName = dev.name;
+              const isConnected =
+                'is_connected' in dev
+                  ? Boolean((dev as any).is_connected)
+                  : Boolean((dev as any).connected);
+              const battery = (dev as any).battery_pct ?? (dev as any).batteryPct;
+              const category = 'category' in dev ? (dev as any).category : 'Paired Device';
+
+              return (
+                <div
+                  key={devName}
+                  className={`flex items-center justify-between px-3 py-2 rounded-xl border transition-colors ${subCardClass(
+                    isConnected && systemState.bluetoothEnabled
                   )}`}
                 >
-                  {dev.connected && systemState.bluetoothEnabled ? 'Disconnect' : 'Connect'}
-                </button>
-              </div>
-            ))}
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Bluetooth
+                      className="w-4 h-4 shrink-0"
+                      style={{
+                        color:
+                          isConnected && systemState.bluetoothEnabled
+                            ? palette.primaryHex
+                            : '#94a3b8',
+                      }}
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate">{devName}</div>
+                      <div className={`text-[10px] ${subMutedText} font-mono tabular-nums`}>
+                        {category}
+                        {battery !== undefined && !Number.isNaN(battery)
+                          ? ` · Battery ${battery}%`
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextConn = !isConnected;
+                      playTactilePop(nextConn ? 'toggleOn' : 'toggleOff');
+                      if (pairedBtDevices.length > 0) {
+                        setPairedBtDevices((prev) =>
+                          prev.map((d) =>
+                            d.name === devName ? { ...d, is_connected: nextConn } : d
+                          )
+                        );
+                      } else {
+                        const nextList = btDevices.map((d) =>
+                          d.name === devName ? { ...d, connected: nextConn } : d
+                        );
+                        setBtDevices(nextList);
+                      }
+                      onUpdateSystemState({
+                        bluetoothEnabled: true,
+                        bluetoothDevice: nextConn ? devName : 'Not connected',
+                      });
+                    }}
+                    style={
+                      isConnected && systemState.bluetoothEnabled
+                        ? { backgroundColor: palette.primaryHex }
+                        : undefined
+                    }
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap ${subBtnClass(
+                      isConnected && systemState.bluetoothEnabled
+                    )}`}
+                  >
+                    {isConnected && systemState.bluetoothEnabled ? 'Disconnect' : 'Connect'}
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -635,24 +925,28 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
             {[
               {
                 key: 'liveCaptions' as const,
+                feature: 'live_captions',
                 label: 'Live Captions',
                 desc: 'Real-time system audio captions',
                 val: systemState.liveCaptions,
               },
               {
                 key: 'accessibilityMonoAudio' as const,
+                feature: 'mono_audio',
                 label: 'Mono Audio',
                 desc: 'Combine left & right channels',
                 val: systemState.accessibilityMonoAudio,
               },
               {
                 key: 'accessibilityStickyKeys' as const,
+                feature: 'sticky_keys',
                 label: 'Sticky Keys',
                 desc: 'Press modifier shortcuts one key at a time',
                 val: systemState.accessibilityStickyKeys,
               },
               {
                 key: 'accessibilityColorFilter' as const,
+                feature: 'color_filter',
                 label: 'Color Filters',
                 desc: 'High-contrast deuteranopia filter',
                 val: systemState.accessibilityColorFilter,
@@ -662,9 +956,18 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                 key={item.key}
                 type="button"
                 aria-pressed={item.val}
-                onClick={() => {
-                  playTactilePop(!item.val ? 'toggleOn' : 'toggleOff');
-                  onUpdateSystemState({ [item.key]: !item.val });
+                onClick={async () => {
+                  const nextVal = !item.val;
+                  playTactilePop(nextVal ? 'toggleOn' : 'toggleOff');
+                  onUpdateSystemState({ [item.key]: nextVal });
+                  try {
+                    await safeInvoke('set_accessibility_feature', {
+                      feature: item.feature,
+                      enable: nextVal,
+                    });
+                  } catch (e) {
+                    console.warn('set_accessibility_feature failed:', e);
+                  }
                 }}
                 style={
                   item.val
@@ -693,7 +996,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
 
         {submenu === 'cast' && (
           <div className="flex-1 overflow-y-auto pill-scroll space-y-1.5 pr-1">
-            {AVAILABLE_CAST_DISPLAYS.map((disp) => {
+            {(castDevices.length > 0 ? castDevices : AVAILABLE_CAST_DISPLAYS).map((disp) => {
               const active = systemState.castDevice === disp.name;
               return (
                 <div
@@ -708,8 +1011,13 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       playTactilePop('confirm');
+                      try {
+                        await safeInvoke('trigger_cast_flyout');
+                      } catch (e) {
+                        console.warn(e);
+                      }
                       onUpdateSystemState({ castDevice: active ? null : disp.name });
                     }}
                     style={active ? { backgroundColor: palette.primaryHex } : undefined}
@@ -740,10 +1048,15 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                 <button
                   key={modeOpt.id}
                   type="button"
-                  onClick={() => {
+                  onClick={async () => {
                     playTactilePop('tab');
                     onUpdateSystemState({ projectMode: modeOpt.id });
                     onTriggerToast(`Display mode: ${modeOpt.label}`);
+                    try {
+                      await safeInvoke('set_project_mode', { mode: modeOpt.id });
+                    } catch (e) {
+                      console.warn('set_project_mode failed:', e);
+                    }
                   }}
                   style={
                     selected
@@ -778,15 +1091,36 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
             <div>
               <div className={`text-[11px] ${subMutedText} mb-1`}>Output Device</div>
               <div className="grid grid-cols-3 gap-1.5">
-                {AUDIO_OUTPUT_LIST.map((dev) => {
-                  const active = audioDevice === dev;
+                {(audioEndpoints.length > 0
+                  ? audioEndpoints.map((ep) => ({
+                      name: ep.name as AudioOutputDevice,
+                      id: ep.id,
+                      isDefault: ep.is_default,
+                    }))
+                  : AUDIO_OUTPUT_LIST.map((dev) => ({
+                      name: dev,
+                      id: dev,
+                      isDefault: audioDevice === dev,
+                    }))
+                ).map((dev) => {
+                  const active = dev.isDefault || audioDevice === dev.name;
                   return (
                     <button
-                      key={dev}
+                      key={dev.id}
                       type="button"
-                      onClick={() => {
+                      onClick={async () => {
                         playTactilePop('tab');
-                        onChangeAudioDevice(dev);
+                        try {
+                          await safeInvoke('set_default_audio_endpoint', { id: dev.id });
+                        } catch (e) {
+                          console.warn('set_default_audio_endpoint failed:', e);
+                        }
+                        if (audioEndpoints.length > 0) {
+                          setAudioEndpoints((prev) =>
+                            prev.map((e) => ({ ...e, is_default: e.id === dev.id }))
+                          );
+                        }
+                        onChangeAudioDevice(dev.name);
                       }}
                       style={active ? { backgroundColor: palette.primaryHex } : undefined}
                       className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium truncate transition-colors ${
@@ -797,7 +1131,54 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                             : 'bg-white/[0.05] hover:bg-white/10 text-slate-300'
                       }`}
                     >
-                      {dev}
+                      {dev.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Spatial Sound Mode Selector */}
+            <div
+              className={`space-y-1.5 pt-1 border-t ${
+                isLight ? 'border-stone-900/15' : 'border-white/10'
+              }`}
+            >
+              <div className={`text-[11px] ${subMutedText}`}>Spatial Sound Format</div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {[
+                  { id: 'off', label: 'Off' },
+                  { id: 'windows_sonic', label: 'Windows Sonic' },
+                  { id: 'dolby_atmos', label: 'Dolby Atmos' },
+                  { id: 'dts_x', label: 'DTS:X' },
+                ].map((sp) => {
+                  const isCurrent =
+                    spatialAudioMode === sp.id ||
+                    (!spatialAudioMode && sp.id === 'off' && !systemState.spatialAudio);
+                  return (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      onClick={async () => {
+                        playTactilePop('tab');
+                        setSpatialAudioMode(sp.id);
+                        onUpdateSystemState({ spatialAudio: sp.id !== 'off' });
+                        try {
+                          await safeInvoke('set_spatial_audio_mode', { mode: sp.id });
+                        } catch (e) {
+                          console.warn('set_spatial_audio_mode failed:', e);
+                        }
+                      }}
+                      style={isCurrent ? { backgroundColor: palette.primaryHex } : undefined}
+                      className={`px-2 py-1.5 rounded-xl text-[11px] font-medium truncate text-center transition-colors ${
+                        isCurrent
+                          ? `${palette.onPrimaryTextClass} font-semibold`
+                          : isLight
+                            ? 'bg-stone-900/[0.05] hover:bg-stone-900/10 text-stone-800'
+                            : 'bg-white/[0.05] hover:bg-white/10 text-slate-300'
+                      }`}
+                    >
+                      {sp.label}
                     </button>
                   );
                 })}
@@ -811,7 +1192,16 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                 }`}
               >
                 <div className={`text-[11px] ${subMutedText}`}>Per-App Volume Mixer</div>
-                {systemState.appMixer.map((ch) => (
+                {(appAudioSessions.length > 0
+                  ? appAudioSessions.map((s) => ({
+                      id: String(s.pid),
+                      appName: s.name,
+                      volumePct: Math.round(s.volume * 100),
+                      muted: s.muted,
+                      pid: s.pid,
+                    }))
+                  : systemState.appMixer
+                ).map((ch) => (
                   <div
                     key={ch.id}
                     className={`flex items-center gap-2.5 rounded-xl px-2.5 py-1.5 border ${
@@ -823,9 +1213,22 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                     <button
                       type="button"
                       aria-label={`Mute ${ch.appName}`}
-                      onClick={() => {
+                      onClick={async () => {
+                        const nextMuted = !ch.muted;
+                        if ('pid' in ch && ch.pid) {
+                          try {
+                            await safeInvoke('set_app_mute', { pid: ch.pid, mute: nextMuted });
+                          } catch (e) {
+                            console.warn(e);
+                          }
+                          setAppAudioSessions((prev) =>
+                            prev.map((item) =>
+                              item.pid === ch.pid ? { ...item, muted: nextMuted } : item
+                            )
+                          );
+                        }
                         const updated = systemState.appMixer.map((item) =>
-                          item.id === ch.id ? { ...item, muted: !item.muted } : item
+                          item.id === ch.id ? { ...item, muted: nextMuted } : item
                         );
                         onUpdateSystemState({ appMixer: updated });
                       }}
@@ -842,7 +1245,22 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                       value={ch.muted ? 0 : ch.volumePct}
                       min={0}
                       max={100}
-                      onChange={(val) => {
+                      onChange={async (val) => {
+                        const volScalar = Math.max(0, Math.min(1, val / 100));
+                        if ('pid' in ch && ch.pid) {
+                          try {
+                            await safeInvoke('set_app_volume', { pid: ch.pid, volume: volScalar });
+                          } catch (e) {
+                            console.warn(e);
+                          }
+                          setAppAudioSessions((prev) =>
+                            prev.map((item) =>
+                              item.pid === ch.pid
+                                ? { ...item, volume: volScalar, muted: val === 0 }
+                                : item
+                            )
+                          );
+                        }
                         const updated = systemState.appMixer.map((item) =>
                           item.id === ch.id ? { ...item, volumePct: val, muted: val === 0 } : item
                         );
@@ -1672,7 +2090,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                       value={brightnessLevel}
                       min={0}
                       max={100}
-                      onChange={onChangeBrightness}
+                      onChange={handleBrightnessChange}
                       styleVariant={preferences.controlSliderStyle}
                       primaryHex={palette.primaryHex}
                       secondaryHex={palette.secondaryHex}
@@ -1697,7 +2115,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                       value={volumeLevel}
                       min={0}
                       max={100}
-                      onChange={onChangeVolume}
+                      onChange={handleVolumeChange}
                       styleVariant={preferences.controlSliderStyle}
                       primaryHex={palette.primaryHex}
                       secondaryHex={palette.secondaryHex}
@@ -1744,7 +2162,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                       value={brightnessLevel}
                       min={0}
                       max={100}
-                      onChange={onChangeBrightness}
+                      onChange={handleBrightnessChange}
                       styleVariant={preferences.controlSliderStyle}
                       primaryHex={palette.primaryHex}
                       secondaryHex={palette.secondaryHex}
@@ -1773,7 +2191,7 @@ export const ControlCenterPanel: React.FC<ControlCenterPanelProps> = ({
                       value={volumeLevel}
                       min={0}
                       max={100}
-                      onChange={onChangeVolume}
+                      onChange={handleVolumeChange}
                       styleVariant={preferences.controlSliderStyle}
                       primaryHex={palette.primaryHex}
                       secondaryHex={palette.secondaryHex}
@@ -1870,10 +2288,84 @@ export const SystemPowerMonitorPanel: React.FC<SystemPowerMonitorPanelProps> = (
     window.setTimeout(() => setCopiedField(null), 1400);
   };
 
-  const runBurstSpeedTest = () => {
+  const runBurstSpeedTest = async () => {
     if (testingSpeed) return;
     setTestingSpeed(true);
     playTactilePop('toggleOn');
+
+    const isTauri =
+      typeof window !== 'undefined' &&
+      ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+
+    if (isTauri) {
+      let unlisten: (() => void) | null = null;
+      try {
+        const { listen } = await import('@tauri-apps/api/event');
+        const { invoke } = await import('@tauri-apps/api/core');
+
+        unlisten = await listen<number>('pill://speedtest-progress', (event) => {
+          if (typeof event.payload === 'number') {
+            const current = Number(event.payload.toFixed(1));
+            onUpdateSystemState({
+              netDownMbps: current,
+              netPeakDownMbps: Math.max(systemState.netPeakDownMbps, current),
+              netHistoryDown: [...systemState.netHistoryDown.slice(-29), current],
+            });
+          }
+        });
+
+        const res = await invoke<any>('run_network_speed_test');
+        const rawDown = res && (typeof res.down_mbps === 'number' ? res.down_mbps : (typeof res.download_mbps === 'number' ? res.download_mbps : null));
+        if (res && typeof rawDown === 'number') {
+          const down = Number(rawDown.toFixed(1));
+          const rawUp = typeof res.up_mbps === 'number' ? res.up_mbps : (typeof res.upload_mbps === 'number' ? res.upload_mbps : undefined);
+          const up = Number((rawUp ?? (down * 0.38)).toFixed(1));
+          onUpdateSystemState({
+            netDownMbps: down,
+            netUpMbps: up,
+            netPeakDownMbps: Math.max(systemState.netPeakDownMbps, down),
+            pingMs: res.ping_ms ?? systemState.pingMs,
+            jitterMs: res.jitter_ms ?? systemState.jitterMs,
+            netHistoryDown: [...systemState.netHistoryDown.slice(-29), down],
+            netHistoryUp: [...systemState.netHistoryUp.slice(-29), up],
+          });
+          playTactilePop('confirm');
+        }
+      } catch (e) {
+        console.warn('run_network_speed_test error, running fallback:', e);
+        let ticks = 0;
+        if (speedTestTimerRef.current !== null) {
+          window.clearInterval(speedTestTimerRef.current);
+        }
+        speedTestTimerRef.current = window.setInterval(() => {
+          ticks++;
+          const simulatedDown = Number((340 + Math.random() * 145).toFixed(1));
+          const simulatedUp = Number((108 + Math.random() * 44).toFixed(1));
+          onUpdateSystemState({
+            netDownMbps: simulatedDown,
+            netUpMbps: simulatedUp,
+            netPeakDownMbps: Math.max(systemState.netPeakDownMbps, simulatedDown),
+            pingMs: Math.max(7, Math.round(9 + Math.random() * 4)),
+            netHistoryDown: [...systemState.netHistoryDown.slice(-29), simulatedDown],
+            netHistoryUp: [...systemState.netHistoryUp.slice(-29), simulatedUp],
+          });
+          if (ticks >= 5) {
+            if (speedTestTimerRef.current !== null) {
+              window.clearInterval(speedTestTimerRef.current);
+              speedTestTimerRef.current = null;
+            }
+            setTestingSpeed(false);
+            playTactilePop('confirm');
+          }
+        }, 260);
+        return;
+      } finally {
+        if (unlisten) unlisten();
+        setTestingSpeed(false);
+      }
+      return;
+    }
+
     let ticks = 0;
     if (speedTestTimerRef.current !== null) {
       window.clearInterval(speedTestTimerRef.current);
@@ -1887,8 +2379,8 @@ export const SystemPowerMonitorPanel: React.FC<SystemPowerMonitorPanelProps> = (
         netUpMbps: simulatedUp,
         netPeakDownMbps: Math.max(systemState.netPeakDownMbps, simulatedDown),
         pingMs: Math.max(7, Math.round(9 + Math.random() * 4)),
-        netHistoryDown: [...systemState.netHistoryDown.slice(1), simulatedDown],
-        netHistoryUp: [...systemState.netHistoryUp.slice(1), simulatedUp],
+        netHistoryDown: [...systemState.netHistoryDown.slice(-29), simulatedDown],
+        netHistoryUp: [...systemState.netHistoryUp.slice(-29), simulatedUp],
       });
       if (ticks >= 5) {
         if (speedTestTimerRef.current !== null) {
@@ -2294,7 +2786,7 @@ export const SystemPowerMonitorPanel: React.FC<SystemPowerMonitorPanelProps> = (
           </div>
           <div className="text-xs font-mono font-semibold tabular-nums mt-0.5">
             {systemState.cpuUsagePct.toFixed(0)}% · {systemState.gpuUsagePct}% ·{' '}
-            {preferences.featureFlags.lowRamEcoMode ? '9.8' : (systemState.pillNativeRamMb ?? systemState.ledgeNativeRamMb ?? 12.4)}MB
+            {preferences.featureFlags.lowRamEcoMode ? '9.8' : (systemState.pillNativeRamMb ?? 12.4)}MB
           </div>
           <div className="text-[10px] font-mono opacity-70 truncate">
             NVMe {systemState.nvmeReadMb} MB/s · {systemState.gpuTempC}°C
